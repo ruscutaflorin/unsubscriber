@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { googleAuthFromEnv, type GoogleAuth } from "./google-auth.ts";
 import { macOsKeychain, type Keychain } from "./keychain.ts";
 import { openStore } from "./store.ts";
+import { yahooImapAuth, type YahooAuth } from "./yahoo-auth.ts";
 
 export type AppHandle = {
   url: string;
@@ -16,11 +17,13 @@ export async function startApp(options: {
   openBrowser: boolean;
   keychain?: Keychain;
   googleAuth?: GoogleAuth;
+  yahooAuth?: YahooAuth;
 }): Promise<AppHandle> {
   await mkdir(options.dataDir, { recursive: true });
   const store = openStore(options.dataDir);
   const keychain = options.keychain ?? macOsKeychain();
   const googleAuth = options.googleAuth ?? googleAuthFromEnv();
+  const yahooAuth = options.yahooAuth ?? yahooImapAuth();
   const pendingStates = new Set<string>();
 
   const server = createServer((request, response) => {
@@ -62,6 +65,44 @@ export async function startApp(options: {
           authorizationUrl: googleAuth.createAuthorizationUrl(state, redirectUri),
         }),
       );
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/mailboxes/yahoo/connect") {
+      const payload = (await readJson(request)) as {
+        address?: string;
+        appPassword?: string;
+      };
+      if (!payload.address || !payload.appPassword) {
+        send(
+          response,
+          400,
+          "application/json",
+          JSON.stringify({ error: "Yahoo email and app password are required" }),
+        );
+        return;
+      }
+      try {
+        await yahooAuth.verify(payload.address, payload.appPassword);
+      } catch {
+        send(
+          response,
+          400,
+          "application/json",
+          JSON.stringify({
+            error: "Yahoo app password could not be used for this Mailbox",
+          }),
+        );
+        return;
+      }
+      const mailbox = {
+        id: randomUUID(),
+        provider: "yahoo" as const,
+        address: payload.address,
+      };
+      store.saveMailbox(mailbox);
+      await keychain.set(mailbox.id, payload.appPassword);
+      send(response, 200, "application/json", JSON.stringify({ mailbox }));
       return;
     }
 
@@ -141,12 +182,14 @@ function appPage(mailboxes: { address: string }[]): string {
       <p>Connect a Gmail or Yahoo Mailbox to build your Subscription inventory.</p>
       <button type="button" id="add">Add Mailbox</button>
       <p><button type="button" id="google">Sign in with Google</button></p>
+      ${yahooForm()}
     </main>`
       : `<main>
       <h1>Mailboxes</h1>
       <ul>${mailboxes.map((mailbox) => `<li>${escapeHtml(mailbox.address)}</li>`).join("")}</ul>
       <button type="button" id="add">Add Mailbox</button>
       <p><button type="button" id="google">Sign in with Google</button></p>
+      ${yahooForm()}
     </main>`;
 
   return `<!doctype html>
@@ -176,9 +219,52 @@ function appPage(mailboxes: { address: string }[]): string {
       }
       document.getElementById("add").addEventListener("click", addMailbox);
       document.getElementById("google").addEventListener("click", addMailbox);
+      document.getElementById("yahoo").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const form = event.target;
+        const response = await fetch("/api/mailboxes/yahoo/connect", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            address: form.address.value,
+            appPassword: form.appPassword.value,
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          document.getElementById("yahoo-error").textContent = data.error;
+          return;
+        }
+        window.location.reload();
+      });
     </script>
   </body>
 </html>`;
+}
+
+function yahooForm(): string {
+  return `<form id="yahoo">
+        <p>Yahoo Mailbox</p>
+        <p><input name="address" type="email" placeholder="Yahoo email" required></p>
+        <p><input name="appPassword" type="password" placeholder="App password" required></p>
+        <p id="yahoo-error"></p>
+        <button type="submit">Connect Yahoo Mailbox</button>
+      </form>`;
+}
+
+function readJson(request: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk as Buffer));
+    request.on("end", () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    request.on("error", reject);
+  });
 }
 
 function escapeHtml(value: string): string {

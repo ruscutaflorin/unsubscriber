@@ -171,6 +171,132 @@ test("lists two Gmail Mailboxes separately and keeps them after restart", async 
   }
 });
 
+test("connects a Yahoo Mailbox with an app password", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const keychain = memoryKeychain();
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain,
+    yahooAuth: fakeYahooAuth({
+      "owner@yahoo.com": "app-pass-ok",
+    }),
+  });
+
+  try {
+    const response = await fetch(`${app.url}/api/mailboxes/yahoo/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        address: "owner@yahoo.com",
+        appPassword: "app-pass-ok",
+      }),
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(JSON.stringify(body).includes("app-pass-ok"), false);
+
+    const listed = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    assert.deepEqual(listed, {
+      mailboxes: [
+        {
+          id: listed.mailboxes[0].id,
+          provider: "yahoo",
+          address: "owner@yahoo.com",
+        },
+      ],
+    });
+    assert.equal(await keychain.get(listed.mailboxes[0].id), "app-pass-ok");
+    const html = await (await fetch(`${app.url}/`)).text();
+    assert.match(html, /owner@yahoo.com/);
+    assert.doesNotMatch(html, /Sign in with Yahoo/);
+  } finally {
+    await app.close();
+  }
+});
+
+test("rejects a Yahoo Mailbox when an app password cannot be used", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    yahooAuth: fakeYahooAuth({}),
+  });
+
+  try {
+    const response = await fetch(`${app.url}/api/mailboxes/yahoo/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        address: "owner@yahoo.com",
+        appPassword: "wrong",
+      }),
+    });
+    assert.equal(response.status, 400);
+    const body = await response.json();
+    assert.match(body.error, /app password/i);
+    const listed = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    assert.deepEqual(listed, { mailboxes: [] });
+  } finally {
+    await app.close();
+  }
+});
+
+test("lists Gmail and Yahoo Mailboxes together", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    yahooAuth: fakeYahooAuth({
+      "owner@yahoo.com": "app-pass-ok",
+    }),
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    await fetch(`${app.url}/api/mailboxes/yahoo/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        address: "owner@yahoo.com",
+        appPassword: "app-pass-ok",
+      }),
+    });
+    const listed = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    assert.deepEqual(
+      listed.mailboxes.map((mailbox: { address: string }) => mailbox.address),
+      ["owner@gmail.com", "owner@yahoo.com"],
+    );
+  } finally {
+    await app.close();
+  }
+});
+
+test("offers a Yahoo email and app password form", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const app = await startApp({ dataDir, port: 0, openBrowser: false });
+  try {
+    const html = await (await fetch(`${app.url}/`)).text();
+    assert.match(html, /Yahoo/);
+    assert.match(html, /app password/i);
+    assert.doesNotMatch(html, /Sign in with Yahoo/);
+  } finally {
+    await app.close();
+  }
+});
+
 test("offers Sign in with Google from Add Mailbox", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
   const app = await startApp({ dataDir, port: 0, openBrowser: false });
@@ -238,6 +364,16 @@ function memoryKeychain() {
     },
     async get(account: string) {
       return secrets.get(account) ?? null;
+    },
+  };
+}
+
+function fakeYahooAuth(accounts: Record<string, string>) {
+  return {
+    async verify(address: string, appPassword: string) {
+      if (accounts[address] !== appPassword) {
+        throw new Error("Yahoo app password could not be used");
+      }
     },
   };
 }

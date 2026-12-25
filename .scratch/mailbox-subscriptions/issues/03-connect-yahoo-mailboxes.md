@@ -6,11 +6,11 @@
 
 **Status:** ready-for-agent
 
-- [ ] Add Mailbox offers a separate Yahoo action: email address plus app password
-- [ ] The UI does not offer Sign in with Yahoo
-- [ ] A valid Yahoo email and app password connect that **Mailbox**
-- [ ] If the Yahoo account cannot use an app password, the owner sees a clear error and the **Mailbox** is not connected
-- [ ] Connected Yahoo **Mailboxes** appear in the same **Mailbox** list as Gmail
-- [ ] Yahoo app passwords are stored in the macOS Keychain
-- [ ] HTTP API responses never include the app password
-- [ ] Tests fake Yahoo IMAP login and the Keychain behind the local HTTP API
+- [x] Add Mailbox offers a separate Yahoo action: email address plus app password
+- [x] The UI does not offer Sign in with Yahoo
+- [x] A valid Yahoo email and app password connect that **Mailbox**
+- [x] If the Yahoo account cannot use an app password, the owner sees a clear error and the **Mailbox** is not connected
+- [x] Connected Yahoo **Mailboxes** appear in the same **Mailbox** list as Gmail
+- [x] Yahoo app passwords are stored in the macOS Keychain
+- [x] HTTP API responses never include the app password
+- [x] Tests fake Yahoo IMAP login and the Keychain behind the local HTTP API
