@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -57,6 +57,132 @@ test("starts from the terminal command and serves the empty UI", async () => {
   }
 });
 
+test("connects a Gmail Mailbox after Google sign-in", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const keychain = memoryKeychain();
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain,
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+  });
+
+  try {
+    const start = await fetch(`${app.url}/api/mailboxes/gmail/connect`, {
+      method: "POST",
+    });
+    assert.equal(start.status, 200);
+    const { authorizationUrl } = (await start.json()) as {
+      authorizationUrl: string;
+    };
+    const state = new URL(authorizationUrl).searchParams.get("state");
+    assert.ok(state);
+
+    const callback = await fetch(
+      `${app.url}/oauth/google/callback?code=code-a&state=${state}`,
+      { redirect: "manual" },
+    );
+    assert.equal(callback.status, 302);
+
+    const listed = await fetch(`${app.url}/api/mailboxes`);
+    const body = await listed.json();
+    assert.deepEqual(body, {
+      mailboxes: [
+        {
+          id: body.mailboxes[0].id,
+          provider: "gmail",
+          address: "owner@gmail.com",
+        },
+      ],
+    });
+    assert.equal(JSON.stringify(body).includes("access-a"), false);
+    assert.equal(JSON.stringify(body).includes("refresh-a"), false);
+    assert.equal(await keychain.get(body.mailboxes[0].id), JSON.stringify({
+      accessToken: "access-a",
+      refreshToken: "refresh-a",
+    }));
+    const sqlite = await readFile(join(dataDir, "unsubscriber.sqlite"));
+    assert.equal(sqlite.includes("access-a"), false);
+    assert.equal(sqlite.includes("refresh-a"), false);
+  } finally {
+    await app.close();
+  }
+});
+
+test("lists two Gmail Mailboxes separately and keeps them after restart", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const keychain = memoryKeychain();
+  const googleAuth = fakeGoogleAuth({
+    "code-a": {
+      address: "one@gmail.com",
+      accessToken: "access-one",
+      refreshToken: "refresh-one",
+    },
+    "code-b": {
+      address: "two@gmail.com",
+      accessToken: "access-two",
+      refreshToken: "refresh-two",
+    },
+  });
+
+  const first = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain,
+    googleAuth,
+  });
+
+  try {
+    await connectGmail(first.url, "code-a");
+    await connectGmail(first.url, "code-b");
+    const listed = await (await fetch(`${first.url}/api/mailboxes`)).json();
+    assert.deepEqual(
+      listed.mailboxes.map((mailbox: { address: string }) => mailbox.address),
+      ["one@gmail.com", "two@gmail.com"],
+    );
+    const html = await (await fetch(`${first.url}/`)).text();
+    assert.match(html, /one@gmail.com/);
+    assert.match(html, /two@gmail.com/);
+    assert.match(html, /Sign in with Google/);
+  } finally {
+    await first.close();
+  }
+
+  const second = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain,
+    googleAuth,
+  });
+  try {
+    const listed = await (await fetch(`${second.url}/api/mailboxes`)).json();
+    assert.equal(listed.mailboxes.length, 2);
+  } finally {
+    await second.close();
+  }
+});
+
+test("offers Sign in with Google from Add Mailbox", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const app = await startApp({ dataDir, port: 0, openBrowser: false });
+  try {
+    const html = await (await fetch(`${app.url}/`)).text();
+    assert.match(html, /Add Mailbox/);
+    assert.match(html, /Sign in with Google/);
+  } finally {
+    await app.close();
+  }
+});
+
 test("shows an empty state that makes Add Mailbox the next step", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
   const app = await startApp({ dataDir, port: 0, openBrowser: false });
@@ -71,6 +197,19 @@ test("shows an empty state that makes Add Mailbox the next step", async () => {
     await app.close();
   }
 });
+
+async function connectGmail(appUrl: string, code: string) {
+  const start = await fetch(`${appUrl}/api/mailboxes/gmail/connect`, {
+    method: "POST",
+  });
+  const { authorizationUrl } = (await start.json()) as {
+    authorizationUrl: string;
+  };
+  const state = new URL(authorizationUrl).searchParams.get("state");
+  await fetch(`${appUrl}/oauth/google/callback?code=${code}&state=${state}`, {
+    redirect: "manual",
+  });
+}
 
 async function waitForHtml(url: string): Promise<string> {
   const deadline = Date.now() + 5000;
@@ -89,6 +228,45 @@ async function waitForHtml(url: string): Promise<string> {
   }
 
   throw lastError ?? new Error(`Timed out waiting for ${url}`);
+}
+
+function memoryKeychain() {
+  const secrets = new Map<string, string>();
+  return {
+    async set(account: string, secret: string) {
+      secrets.set(account, secret);
+    },
+    async get(account: string) {
+      return secrets.get(account) ?? null;
+    },
+  };
+}
+
+function fakeGoogleAuth(
+  codes: Record<
+    string,
+    { address: string; accessToken: string; refreshToken: string }
+  >,
+) {
+  return {
+    createAuthorizationUrl(state: string, redirectUri: string) {
+      const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+      url.searchParams.set("state", state);
+      url.searchParams.set("redirect_uri", redirectUri);
+      url.searchParams.set(
+        "scope",
+        "https://www.googleapis.com/auth/gmail.readonly",
+      );
+      return url.toString();
+    },
+    async exchangeCode(code: string) {
+      const result = codes[code];
+      if (!result) {
+        throw new Error("Unknown Google sign-in code");
+      }
+      return result;
+    },
+  };
 }
 
 function onceExit(child: ReturnType<typeof spawn>): Promise<void> {

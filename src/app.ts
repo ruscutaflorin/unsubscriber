@@ -1,5 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { googleAuthFromEnv, type GoogleAuth } from "./google-auth.ts";
+import { macOsKeychain, type Keychain } from "./keychain.ts";
+import { openStore } from "./store.ts";
 
 export type AppHandle = {
   url: string;
@@ -10,25 +14,99 @@ export async function startApp(options: {
   dataDir: string;
   port: number;
   openBrowser: boolean;
+  keychain?: Keychain;
+  googleAuth?: GoogleAuth;
 }): Promise<AppHandle> {
   await mkdir(options.dataDir, { recursive: true });
+  const store = openStore(options.dataDir);
+  const keychain = options.keychain ?? macOsKeychain();
+  const googleAuth = options.googleAuth ?? googleAuthFromEnv();
+  const pendingStates = new Set<string>();
 
   const server = createServer((request, response) => {
-    if (request.method === "GET" && request.url === "/api/mailboxes") {
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ mailboxes: [] }));
-      return;
-    }
-
-    if (request.method === "GET" && (request.url === "/" || request.url === "/index.html")) {
-      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      response.end(emptyStatePage());
-      return;
-    }
-
-    response.writeHead(404, { "content-type": "text/plain" });
-    response.end("Not found");
+    void handleRequest(request, response).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : "Request failed";
+      send(response, 500, "text/plain; charset=utf-8", message);
+    });
   });
+
+  async function handleRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ) {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+
+    if (request.method === "GET" && url.pathname === "/api/mailboxes") {
+      send(
+        response,
+        200,
+        "application/json",
+        JSON.stringify({ mailboxes: store.listMailboxes() }),
+      );
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/mailboxes/gmail/connect") {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Server did not bind to a TCP port");
+      }
+      const state = randomUUID();
+      pendingStates.add(state);
+      const redirectUri = `http://127.0.0.1:${address.port}/oauth/google/callback`;
+      send(
+        response,
+        200,
+        "application/json",
+        JSON.stringify({
+          authorizationUrl: googleAuth.createAuthorizationUrl(state, redirectUri),
+        }),
+      );
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/oauth/google/callback") {
+      const code = url.searchParams.get("code");
+      const state = url.searchParams.get("state");
+      if (!code || !state || !pendingStates.has(state)) {
+        send(response, 400, "text/plain; charset=utf-8", "Google sign-in failed");
+        return;
+      }
+      pendingStates.delete(state);
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Server did not bind to a TCP port");
+      }
+      const redirectUri = `http://127.0.0.1:${address.port}/oauth/google/callback`;
+      const tokens = await googleAuth.exchangeCode(code, redirectUri);
+      const mailbox = {
+        id: randomUUID(),
+        provider: "gmail" as const,
+        address: tokens.address,
+      };
+      store.saveMailbox(mailbox);
+      await keychain.set(
+        mailbox.id,
+        JSON.stringify({
+          accessToken: tokens.accessToken,
+          refreshToken: tokens.refreshToken,
+        }),
+      );
+      response.writeHead(302, { location: "/" });
+      response.end();
+      return;
+    }
+
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/" || url.pathname === "/index.html")
+    ) {
+      send(response, 200, "text/html; charset=utf-8", appPage(store.listMailboxes()));
+      return;
+    }
+
+    send(response, 404, "text/plain; charset=utf-8", "Not found");
+  }
 
   await listen(server, options.port);
   const address = server.address();
@@ -38,11 +116,39 @@ export async function startApp(options: {
 
   return {
     url: `http://127.0.0.1:${address.port}`,
-    close: () => close(server),
+    close: async () => {
+      await close(server);
+      store.close();
+    },
   };
 }
 
-function emptyStatePage(): string {
+function send(
+  response: ServerResponse,
+  status: number,
+  contentType: string,
+  body: string,
+) {
+  response.writeHead(status, { "content-type": contentType });
+  response.end(body);
+}
+
+function appPage(mailboxes: { address: string }[]): string {
+  const body =
+    mailboxes.length === 0
+      ? `<main class="empty">
+      <h1>No Mailboxes connected</h1>
+      <p>Connect a Gmail or Yahoo Mailbox to build your Subscription inventory.</p>
+      <button type="button" id="add">Add Mailbox</button>
+      <p><button type="button" id="google">Sign in with Google</button></p>
+    </main>`
+      : `<main>
+      <h1>Mailboxes</h1>
+      <ul>${mailboxes.map((mailbox) => `<li>${escapeHtml(mailbox.address)}</li>`).join("")}</ul>
+      <button type="button" id="add">Add Mailbox</button>
+      <p><button type="button" id="google">Sign in with Google</button></p>
+    </main>`;
+
   return `<!doctype html>
 <html lang="en">
   <head>
@@ -52,20 +158,35 @@ function emptyStatePage(): string {
     <style>
       :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
       body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
-      main { max-width: 32rem; padding: 2rem; text-align: center; }
+      main { max-width: 36rem; padding: 2rem; }
       h1 { font-size: 1.5rem; margin: 0 0 0.75rem; }
       p { margin: 0 0 1.5rem; line-height: 1.5; }
       button { font: inherit; padding: 0.7rem 1.1rem; }
+      ul { padding-left: 1.2rem; }
+      .empty { text-align: center; }
     </style>
   </head>
   <body>
-    <main>
-      <h1>No Mailboxes connected</h1>
-      <p>Connect a Gmail or Yahoo Mailbox to build your Subscription inventory.</p>
-      <button type="button">Add Mailbox</button>
-    </main>
+    ${body}
+    <script>
+      async function addMailbox() {
+        const response = await fetch("/api/mailboxes/gmail/connect", { method: "POST" });
+        const data = await response.json();
+        window.location.href = data.authorizationUrl;
+      }
+      document.getElementById("add").addEventListener("click", addMailbox);
+      document.getElementById("google").addEventListener("click", addMailbox);
+    </script>
   </body>
 </html>`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
 }
 
 function listen(server: Server, port: number): Promise<void> {
