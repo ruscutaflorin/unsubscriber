@@ -7,6 +7,7 @@ const service = "unsubscriber";
 export type Keychain = {
   set: (account: string, secret: string) => Promise<void>;
   get: (account: string) => Promise<string | null>;
+  delete: (account: string) => Promise<void>;
 };
 
 export function macOsKeychain(): Keychain {
@@ -36,6 +37,19 @@ export function macOsKeychain(): Keychain {
         return stdout.trim();
       } catch {
         return null;
+      }
+    },
+    async delete(account) {
+      try {
+        await execFileAsync("security", [
+          "delete-generic-password",
+          "-s",
+          service,
+          "-a",
+          account,
+        ]);
+      } catch {
+        // Missing secrets are already disconnected.
       }
     },
   };

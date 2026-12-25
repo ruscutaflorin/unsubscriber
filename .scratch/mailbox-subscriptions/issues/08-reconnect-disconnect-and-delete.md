@@ -6,11 +6,11 @@
 
 **Status:** ready-for-agent
 
-- [ ] When a Google token or Yahoo app password no longer works, that **Mailbox** is marked as needing reconnect
-- [ ] A **Mailbox** that needs reconnect keeps its inventory and is skipped on scan
-- [ ] A Gmail **Mailbox** can be reconnected with Google sign-in
-- [ ] A Yahoo **Mailbox** can be reconnected by pasting a new app password
-- [ ] Disconnect removes secrets, stops scans for that **Mailbox**, and keeps its inventory
-- [ ] Delete removes the **Mailbox**, its secrets, and its inventory rows
-- [ ] Disconnect and delete are separate actions in the UI
-- [ ] Tests cover reconnect-needed skip, disconnect, and delete at the local HTTP API
+- [x] When a Google token or Yahoo app password no longer works, that **Mailbox** is marked as needing reconnect
+- [x] A **Mailbox** that needs reconnect keeps its inventory and is skipped on scan
+- [x] A Gmail **Mailbox** can be reconnected with Google sign-in
+- [x] A Yahoo **Mailbox** can be reconnected by pasting a new app password
+- [x] Disconnect removes secrets, stops scans for that **Mailbox**, and keeps its inventory
+- [x] Delete removes the **Mailbox**, its secrets, and its inventory rows
+- [x] Disconnect and delete are separate actions in the UI
+- [x] Tests cover reconnect-needed skip, disconnect, and delete at the local HTTP API

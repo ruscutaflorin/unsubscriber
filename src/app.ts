@@ -38,7 +38,7 @@ export async function startApp(options: {
   const googleAuth = options.googleAuth ?? googleAuthFromEnv();
   const yahooAuth = options.yahooAuth ?? yahooImapAuth();
   const now = options.now ?? (() => new Date());
-  const pendingStates = new Set<string>();
+  const pendingStates = new Map<string, string | null>();
 
   const server = createServer((request, response) => {
     void handleRequest(request, response).catch((error: unknown) => {
@@ -51,6 +51,14 @@ export async function startApp(options: {
     const mailbox = store.listMailboxes().find((item) => item.id === mailboxId);
     if (!mailbox) {
       throw new Error("Mailbox not found");
+    }
+    if (mailbox.disconnected || mailbox.reconnectNeeded) {
+      return [];
+    }
+    const secret = await keychain.get(mailbox.id);
+    if (!secret) {
+      store.setReconnectNeeded(mailbox.id, true);
+      throw new Error("Mailbox needs reconnect");
     }
     store.setScanStatus(mailbox.id, "scanning");
     try {
@@ -89,11 +97,15 @@ export async function startApp(options: {
         200,
         "application/json",
         JSON.stringify({
-          mailboxes: store.listMailboxes().map(({ id, provider, address }) => ({
-            id,
-            provider,
-            address,
-          })),
+          mailboxes: store.listMailboxes().map(
+            ({ id, provider, address, reconnectNeeded, disconnected }) => ({
+              id,
+              provider,
+              address,
+              reconnectNeeded,
+              disconnected,
+            }),
+          ),
         }),
       );
       return;
@@ -105,7 +117,7 @@ export async function startApp(options: {
         throw new Error("Server did not bind to a TCP port");
       }
       const state = randomUUID();
-      pendingStates.add(state);
+      pendingStates.set(state, null);
       const redirectUri = `http://127.0.0.1:${address.port}/oauth/google/callback`;
       send(
         response,
@@ -137,7 +149,11 @@ export async function startApp(options: {
     if (request.method === "POST" && url.pathname === "/api/scan") {
       const results = [];
       for (const mailbox of store.listMailboxes()) {
-        results.push(await scanMailbox(mailbox.id));
+        try {
+          results.push(await scanMailbox(mailbox.id));
+        } catch {
+          results.push([]);
+        }
       }
       send(response, 200, "application/json", JSON.stringify({ results }));
       return;
@@ -154,9 +170,25 @@ export async function startApp(options: {
       }
       try {
         const rows = await scanMailbox(mailbox.id);
+        const updated = store.listMailboxes().find((item) => item.id === mailbox.id);
+        if (updated?.reconnectNeeded) {
+          send(
+            response,
+            409,
+            "application/json",
+            JSON.stringify({ error: "Mailbox needs reconnect" }),
+          );
+          return;
+        }
         send(response, 200, "application/json", JSON.stringify({ rows }));
-      } catch {
-        send(response, 500, "application/json", JSON.stringify({ error: "Scan failed" }));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Scan failed";
+        send(
+          response,
+          message.includes("reconnect") ? 409 : 500,
+          "application/json",
+          JSON.stringify({ error: message }),
+        );
       }
       return;
     }
@@ -196,6 +228,86 @@ export async function startApp(options: {
         payload.identity,
         url.pathname.endsWith("/hide"),
       );
+      send(response, 200, "application/json", JSON.stringify({ ok: true }));
+      return;
+    }
+
+    const mailboxAction = url.pathname.match(
+      /^\/api\/mailboxes\/([^/]+)\/(reconnect|disconnect)$/,
+    );
+    if (request.method === "POST" && mailboxAction) {
+      const mailbox = store
+        .listMailboxes()
+        .find((item) => item.id === mailboxAction[1]);
+      if (!mailbox) {
+        send(response, 404, "application/json", JSON.stringify({ error: "Mailbox not found" }));
+        return;
+      }
+      if (mailboxAction[2] === "disconnect") {
+        await keychain.delete(mailbox.id);
+        store.setDisconnected(mailbox.id, true);
+        send(response, 200, "application/json", JSON.stringify({ ok: true }));
+        return;
+      }
+      if (mailbox.provider === "gmail") {
+        const address = server.address();
+        if (!address || typeof address === "string") {
+          throw new Error("Server did not bind to a TCP port");
+        }
+        const state = randomUUID();
+        pendingStates.set(state, mailbox.id);
+        const redirectUri = `http://127.0.0.1:${address.port}/oauth/google/callback`;
+        send(
+          response,
+          200,
+          "application/json",
+          JSON.stringify({
+            authorizationUrl: googleAuth.createAuthorizationUrl(state, redirectUri),
+          }),
+        );
+        return;
+      }
+      const payload = (await readJson(request)) as { appPassword?: string };
+      if (!payload.appPassword) {
+        send(
+          response,
+          400,
+          "application/json",
+          JSON.stringify({ error: "Yahoo app password is required" }),
+        );
+        return;
+      }
+      try {
+        await yahooAuth.verify(mailbox.address, payload.appPassword);
+      } catch {
+        send(
+          response,
+          400,
+          "application/json",
+          JSON.stringify({
+            error: "Yahoo app password could not be used for this Mailbox",
+          }),
+        );
+        return;
+      }
+      await keychain.set(mailbox.id, payload.appPassword);
+      store.setReconnectNeeded(mailbox.id, false);
+      store.setDisconnected(mailbox.id, false);
+      send(response, 200, "application/json", JSON.stringify({ ok: true }));
+      return;
+    }
+
+    const deleteMatch = url.pathname.match(/^\/api\/mailboxes\/([^/]+)$/);
+    if (request.method === "DELETE" && deleteMatch) {
+      const mailbox = store
+        .listMailboxes()
+        .find((item) => item.id === deleteMatch[1]);
+      if (!mailbox) {
+        send(response, 404, "application/json", JSON.stringify({ error: "Mailbox not found" }));
+        return;
+      }
+      await keychain.delete(mailbox.id);
+      store.deleteMailbox(mailbox.id);
       send(response, 200, "application/json", JSON.stringify({ ok: true }));
       return;
     }
@@ -245,6 +357,7 @@ export async function startApp(options: {
         send(response, 400, "text/plain; charset=utf-8", "Google sign-in failed");
         return;
       }
+      const reconnectId = pendingStates.get(state) ?? null;
       pendingStates.delete(state);
       const address = server.address();
       if (!address || typeof address === "string") {
@@ -252,12 +365,19 @@ export async function startApp(options: {
       }
       const redirectUri = `http://127.0.0.1:${address.port}/oauth/google/callback`;
       const tokens = await googleAuth.exchangeCode(code, redirectUri);
-      const mailbox = {
+      const existing = reconnectId
+        ? store.listMailboxes().find((item) => item.id === reconnectId)
+        : undefined;
+      const mailbox = existing ?? {
         id: randomUUID(),
         provider: "gmail" as const,
         address: tokens.address,
       };
-      store.saveMailbox(mailbox);
+      if (!existing) {
+        store.saveMailbox(mailbox);
+      }
+      store.setReconnectNeeded(mailbox.id, false);
+      store.setDisconnected(mailbox.id, false);
       await keychain.set(
         mailbox.id,
         JSON.stringify({
@@ -333,6 +453,8 @@ function appPage(
     address: string;
     scanned: boolean;
     scanStatus: string;
+    reconnectNeeded: boolean;
+    disconnected: boolean;
   }[],
   inventory: {
     label: string;
@@ -363,7 +485,10 @@ function appPage(
     .map((mailbox) => {
       const status =
         mailbox.scanStatus === "idle" ? "" : ` (${escapeHtml(mailbox.scanStatus)})`;
-      return `<button type="button" data-scan="${escapeHtml(mailbox.id)}">Scan ${escapeHtml(mailbox.address)}</button>${status}`;
+      const reconnect = mailbox.reconnectNeeded
+        ? ` reconnect needed <button type="button" data-reconnect="${escapeHtml(mailbox.id)}">Reconnect</button>`
+        : "";
+      return `<button type="button" data-scan="${escapeHtml(mailbox.id)}">Scan ${escapeHtml(mailbox.address)}</button>${status}${reconnect} <button type="button" data-disconnect="${escapeHtml(mailbox.id)}">Disconnect</button> <button type="button" data-delete="${escapeHtml(mailbox.id)}">Delete</button>`;
     })
     .join("");
   const body =
@@ -445,6 +570,29 @@ function appPage(
               identity: button.getAttribute("data-identity"),
             }),
           });
+          window.location.reload();
+        });
+      }
+      for (const button of document.querySelectorAll("[data-disconnect]")) {
+        button.addEventListener("click", async () => {
+          await fetch("/api/mailboxes/" + button.getAttribute("data-disconnect") + "/disconnect", { method: "POST" });
+          window.location.reload();
+        });
+      }
+      for (const button of document.querySelectorAll("[data-delete]")) {
+        button.addEventListener("click", async () => {
+          await fetch("/api/mailboxes/" + button.getAttribute("data-delete"), { method: "DELETE" });
+          window.location.reload();
+        });
+      }
+      for (const button of document.querySelectorAll("[data-reconnect]")) {
+        button.addEventListener("click", async () => {
+          const response = await fetch("/api/mailboxes/" + button.getAttribute("data-reconnect") + "/reconnect", { method: "POST" });
+          const data = await response.json();
+          if (data.authorizationUrl) {
+            window.location.href = data.authorizationUrl;
+            return;
+          }
           window.location.reload();
         });
       }

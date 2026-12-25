@@ -10,6 +10,8 @@ export type MailboxRecord = {
   lastSuccessfulScan: string | null;
   scanned: boolean;
   scanStatus: "idle" | "scanning" | "failed" | "ok";
+  reconnectNeeded: boolean;
+  disconnected: boolean;
 };
 
 export function openStore(dataDir: string) {
@@ -21,7 +23,9 @@ export function openStore(dataDir: string) {
       address TEXT NOT NULL UNIQUE,
       last_successful_scan TEXT,
       scanned INTEGER NOT NULL DEFAULT 0,
-      scan_status TEXT NOT NULL DEFAULT 'idle'
+      scan_status TEXT NOT NULL DEFAULT 'idle',
+      reconnect_needed INTEGER NOT NULL DEFAULT 0,
+      disconnected INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS subscriptions (
       mailbox_id TEXT NOT NULL,
@@ -47,6 +51,20 @@ export function openStore(dataDir: string) {
   } catch {
     // Existing databases already have the column.
   }
+  try {
+    db.exec(
+      "ALTER TABLE mailboxes ADD COLUMN reconnect_needed INTEGER NOT NULL DEFAULT 0",
+    );
+  } catch {
+    // Existing databases already have the column.
+  }
+  try {
+    db.exec(
+      "ALTER TABLE mailboxes ADD COLUMN disconnected INTEGER NOT NULL DEFAULT 0",
+    );
+  } catch {
+    // Existing databases already have the column.
+  }
   return {
     listMailboxes(): MailboxRecord[] {
       return db
@@ -54,7 +72,9 @@ export function openStore(dataDir: string) {
           `SELECT id, provider, address,
                   last_successful_scan AS lastSuccessfulScan,
                   scanned,
-                  scan_status AS scanStatus
+                  scan_status AS scanStatus,
+                  reconnect_needed AS reconnectNeeded,
+                  disconnected
            FROM mailboxes ORDER BY address`,
         )
         .all()
@@ -67,6 +87,8 @@ export function openStore(dataDir: string) {
             : null,
           scanned: Boolean(row.scanned),
           scanStatus: (row.scanStatus as MailboxRecord["scanStatus"]) ?? "idle",
+          reconnectNeeded: Boolean(row.reconnectNeeded),
+          disconnected: Boolean(row.disconnected),
         }));
     },
     saveMailbox(mailbox: Pick<MailboxRecord, "id" | "provider" | "address">) {
@@ -107,6 +129,22 @@ export function openStore(dataDir: string) {
       db.prepare(
         "UPDATE mailboxes SET last_successful_scan = ?, scanned = 1, scan_status = 'ok' WHERE id = ?",
       ).run(scannedAt, mailboxId);
+    },
+    setReconnectNeeded(mailboxId: string, reconnectNeeded: boolean) {
+      db.prepare("UPDATE mailboxes SET reconnect_needed = ? WHERE id = ?").run(
+        reconnectNeeded ? 1 : 0,
+        mailboxId,
+      );
+    },
+    setDisconnected(mailboxId: string, disconnected: boolean) {
+      db.prepare("UPDATE mailboxes SET disconnected = ? WHERE id = ?").run(
+        disconnected ? 1 : 0,
+        mailboxId,
+      );
+    },
+    deleteMailbox(mailboxId: string) {
+      db.prepare("DELETE FROM subscriptions WHERE mailbox_id = ?").run(mailboxId);
+      db.prepare("DELETE FROM mailboxes WHERE id = ?").run(mailboxId);
     },
     setScanStatus(mailboxId: string, scanStatus: MailboxRecord["scanStatus"]) {
       db.prepare("UPDATE mailboxes SET scan_status = ? WHERE id = ?").run(

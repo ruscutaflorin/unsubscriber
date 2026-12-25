@@ -99,6 +99,8 @@ test("connects a Gmail Mailbox after Google sign-in", async () => {
           id: body.mailboxes[0].id,
           provider: "gmail",
           address: "owner@gmail.com",
+          reconnectNeeded: false,
+          disconnected: false,
         },
       ],
     });
@@ -205,6 +207,8 @@ test("connects a Yahoo Mailbox with an app password", async () => {
           id: listed.mailboxes[0].id,
           provider: "yahoo",
           address: "owner@yahoo.com",
+          reconnectNeeded: false,
+          disconnected: false,
         },
       ],
     });
@@ -913,6 +917,162 @@ test("filters, searches, hides, and unhides Subscription inventory rows", async 
   }
 });
 
+test("marks reconnect, skips scans, disconnects, and deletes Mailboxes", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const keychain = memoryKeychain();
+  const gmailMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-20T12:00:00Z",
+      labels: ["INBOX"],
+      from: "News Weekly <news@example.com>",
+      subject: "This week",
+      listId: "news.example.com",
+      listUnsubscribe: "<https://example.com/leave>",
+    },
+  ]);
+  const yahooMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-18T12:00:00Z",
+      labels: ["INBOX"],
+      from: "Yahoo Digest <digest@example.com>",
+      subject: "Digest",
+      listId: "digest.example.com",
+      listUnsubscribe: "<https://example.com/digest>",
+    },
+  ]);
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain,
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+      "code-b": {
+        address: "owner@gmail.com",
+        accessToken: "access-b",
+        refreshToken: "refresh-b",
+      },
+    }),
+    yahooAuth: fakeYahooAuth({
+      "owner@yahoo.com": "app-pass-ok",
+      "owner@yahoo.com#new": "app-pass-new",
+    }),
+    gmailMail,
+    yahooMail,
+    now: () => new Date("2026-12-25T12:00:00Z"),
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    await fetch(`${app.url}/api/mailboxes/yahoo/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        address: "owner@yahoo.com",
+        appPassword: "app-pass-ok",
+      }),
+    });
+    await fetch(`${app.url}/api/scan`, { method: "POST" });
+    const listed = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    const gmail = listed.mailboxes.find(
+      (mailbox: { provider: string }) => mailbox.provider === "gmail",
+    );
+    const yahoo = listed.mailboxes.find(
+      (mailbox: { provider: string }) => mailbox.provider === "yahoo",
+    );
+
+    await keychain.delete(gmail.id);
+    const expired = await fetch(`${app.url}/api/mailboxes/${gmail.id}/scan`, {
+      method: "POST",
+    });
+    assert.equal(expired.status, 409);
+    const afterExpire = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    assert.equal(
+      afterExpire.mailboxes.find((mailbox: { id: string }) => mailbox.id === gmail.id)
+        .reconnectNeeded,
+      true,
+    );
+    const inventory = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(
+      inventory.rows.some((row: { mailboxAddress: string }) => row.mailboxAddress === "owner@gmail.com"),
+      true,
+    );
+    const callsBeforeSkip = gmailMail.calls;
+    await fetch(`${app.url}/api/scan`, { method: "POST" });
+    assert.equal(gmailMail.calls, callsBeforeSkip);
+
+    const reconnect = await fetch(
+      `${app.url}/api/mailboxes/${gmail.id}/reconnect`,
+      { method: "POST" },
+    );
+    const { authorizationUrl } = (await reconnect.json()) as {
+      authorizationUrl: string;
+    };
+    const state = new URL(authorizationUrl).searchParams.get("state");
+    await fetch(`${app.url}/oauth/google/callback?code=code-b&state=${state}`, {
+      redirect: "manual",
+    });
+    const afterReconnect = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    assert.equal(
+      afterReconnect.mailboxes.find((mailbox: { id: string }) => mailbox.id === gmail.id)
+        .reconnectNeeded,
+      false,
+    );
+
+    const yahooReconnect = await fetch(
+      `${app.url}/api/mailboxes/${yahoo.id}/reconnect`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ appPassword: "app-pass-new" }),
+      },
+    );
+    assert.equal(yahooReconnect.status, 200);
+
+    const html = await (await fetch(`${app.url}/`)).text();
+    assert.match(html, /Disconnect/);
+    assert.match(html, /Delete/);
+
+    const disconnect = await fetch(
+      `${app.url}/api/mailboxes/${gmail.id}/disconnect`,
+      { method: "POST" },
+    );
+    assert.equal(disconnect.status, 200);
+    assert.equal(await keychain.get(gmail.id), null);
+    const afterDisconnect = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(
+      afterDisconnect.rows.some(
+        (row: { mailboxAddress: string }) => row.mailboxAddress === "owner@gmail.com",
+      ),
+      true,
+    );
+
+    const remove = await fetch(`${app.url}/api/mailboxes/${yahoo.id}`, {
+      method: "DELETE",
+    });
+    assert.equal(remove.status, 200);
+    assert.equal(await keychain.get(yahoo.id), null);
+    const afterDelete = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    assert.equal(
+      afterDelete.mailboxes.some((mailbox: { id: string }) => mailbox.id === yahoo.id),
+      false,
+    );
+    const remaining = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(
+      remaining.rows.some(
+        (row: { mailboxAddress: string }) => row.mailboxAddress === "owner@yahoo.com",
+      ),
+      false,
+    );
+  } finally {
+    await app.close();
+  }
+});
+
 test("offers Sign in with Google from Add Mailbox", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
   const app = await startApp({ dataDir, port: 0, openBrowser: false });
@@ -981,6 +1141,9 @@ function memoryKeychain() {
     async get(account: string) {
       return secrets.get(account) ?? null;
     },
+    async delete(account: string) {
+      secrets.delete(account);
+    },
   };
 }
 
@@ -1017,7 +1180,10 @@ function fakeGmailMail(
 function fakeYahooAuth(accounts: Record<string, string>) {
   return {
     async verify(address: string, appPassword: string) {
-      if (accounts[address] !== appPassword) {
+      if (
+        accounts[address] !== appPassword &&
+        accounts[`${address}#new`] !== appPassword
+      ) {
         throw new Error("Yahoo app password could not be used");
       }
     },
