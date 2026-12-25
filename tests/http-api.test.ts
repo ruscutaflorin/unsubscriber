@@ -162,6 +162,7 @@ test("lists two Gmail Mailboxes separately and keeps them after restart", async 
     openBrowser: false,
     keychain,
     googleAuth,
+    gmailMail: fakeGmailMail([]),
   });
   try {
     const listed = await (await fetch(`${second.url}/api/mailboxes`)).json();
@@ -489,6 +490,287 @@ test("keeps the same Subscription on Gmail and Yahoo as two inventory rows", asy
   }
 });
 
+test("reads mail since the last successful scan on a later scan", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  let now = new Date("2026-12-25T12:00:00Z");
+  const gmailMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-20T12:00:00Z",
+      labels: ["INBOX"],
+      from: "News Weekly <news@example.com>",
+      subject: "This week",
+      listId: "news.example.com",
+      listUnsubscribe: "<https://example.com/leave>",
+    },
+  ]);
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    gmailMail,
+    now: () => now,
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    const mailboxes = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    await fetch(`${app.url}/api/mailboxes/${mailboxes.mailboxes[0].id}/scan`, {
+      method: "POST",
+    });
+    now = new Date("2026-12-26T12:00:00Z");
+    gmailMail.messages = [
+      {
+        receivedAt: "2026-12-26T08:00:00Z",
+        labels: ["INBOX"],
+        from: "News Weekly <news@example.com>",
+        subject: "Next week",
+        listId: "news.example.com",
+        listUnsubscribe: "<https://example.com/leave>",
+      },
+    ];
+    await fetch(`${app.url}/api/mailboxes/${mailboxes.mailboxes[0].id}/scan`, {
+      method: "POST",
+    });
+    assert.equal(gmailMail.lastSince, "2026-12-25T12:00:00.000Z");
+    const inventory = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(inventory.rows[0].firstSeen, "2026-12-20T12:00:00Z");
+    assert.equal(inventory.rows[0].lastSeen, "2026-12-26T08:00:00Z");
+    assert.equal(inventory.rows[0].lastSubject, "Next week");
+  } finally {
+    await app.close();
+  }
+});
+
+test("scans every Mailbox from Scan all and leaves others alone when scanning one", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const gmailMail = fakeGmailMail([]);
+  const yahooMail = fakeGmailMail([]);
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    yahooAuth: fakeYahooAuth({ "owner@yahoo.com": "app-pass-ok" }),
+    gmailMail,
+    yahooMail,
+    now: () => new Date("2026-12-25T12:00:00Z"),
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    await fetch(`${app.url}/api/mailboxes/yahoo/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        address: "owner@yahoo.com",
+        appPassword: "app-pass-ok",
+      }),
+    });
+    const html = await (await fetch(`${app.url}/`)).text();
+    assert.match(html, />Scan</);
+    const mailboxes = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    const gmail = mailboxes.mailboxes.find(
+      (mailbox: { provider: string }) => mailbox.provider === "gmail",
+    );
+    await fetch(`${app.url}/api/mailboxes/${gmail.id}/scan`, { method: "POST" });
+    assert.equal(gmailMail.calls, 1);
+    assert.equal(yahooMail.calls, 0);
+    const scanAll = await fetch(`${app.url}/api/scan`, { method: "POST" });
+    assert.equal(scanAll.status, 200);
+    assert.equal(gmailMail.calls, 2);
+    assert.equal(yahooMail.calls, 1);
+  } finally {
+    await app.close();
+  }
+});
+
+test("keeps the previous inventory and marks the Mailbox failed when a scan fails", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const gmailMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-20T12:00:00Z",
+      labels: ["INBOX"],
+      from: "News Weekly <news@example.com>",
+      subject: "This week",
+      listId: "news.example.com",
+      listUnsubscribe: "<https://example.com/leave>",
+    },
+  ]);
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    gmailMail,
+    now: () => new Date("2026-12-25T12:00:00Z"),
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    const mailboxes = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    await fetch(`${app.url}/api/mailboxes/${mailboxes.mailboxes[0].id}/scan`, {
+      method: "POST",
+    });
+    gmailMail.fail = true;
+    const failed = await fetch(
+      `${app.url}/api/mailboxes/${mailboxes.mailboxes[0].id}/scan`,
+      { method: "POST" },
+    );
+    assert.equal(failed.status, 500);
+    const inventory = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(inventory.rows.length, 1);
+    assert.equal(inventory.rows[0].lastSubject, "This week");
+    const status = await (await fetch(`${app.url}/api/scan`)).json();
+    assert.equal(status.mailboxes[0].status, "failed");
+    const html = await (await fetch(`${app.url}/`)).text();
+    assert.match(html, /News Weekly/);
+    assert.match(html, /failed/i);
+  } finally {
+    await app.close();
+  }
+});
+
+test("shows per-Mailbox progress and keeps the previous inventory while a scan runs", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const gmailMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-20T12:00:00Z",
+      labels: ["INBOX"],
+      from: "News Weekly <news@example.com>",
+      subject: "This week",
+      listId: "news.example.com",
+      listUnsubscribe: "<https://example.com/leave>",
+    },
+  ]);
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    gmailMail,
+    now: () => new Date("2026-12-25T12:00:00Z"),
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    const mailboxes = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    await fetch(`${app.url}/api/mailboxes/${mailboxes.mailboxes[0].id}/scan`, {
+      method: "POST",
+    });
+    gmailMail.wait = gate;
+    const scanning = fetch(
+      `${app.url}/api/mailboxes/${mailboxes.mailboxes[0].id}/scan`,
+      { method: "POST" },
+    );
+    let status = await (await fetch(`${app.url}/api/scan`)).json();
+    const deadline = Date.now() + 2000;
+    while (status.mailboxes[0].status !== "scanning" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      status = await (await fetch(`${app.url}/api/scan`)).json();
+    }
+    assert.equal(status.mailboxes[0].status, "scanning");
+    const html = await (await fetch(`${app.url}/`)).text();
+    assert.match(html, /News Weekly/);
+    assert.match(html, /scanning/i);
+    release();
+    assert.equal((await scanning).status, 200);
+  } finally {
+    release();
+    await app.close();
+  }
+});
+
+test("refreshes every connected Mailbox when the app opens", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const keychain = memoryKeychain();
+  const googleAuth = fakeGoogleAuth({
+    "code-a": {
+      address: "owner@gmail.com",
+      accessToken: "access-a",
+      refreshToken: "refresh-a",
+    },
+  });
+  const first = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain,
+    googleAuth,
+    gmailMail: fakeGmailMail([]),
+    now: () => new Date("2026-12-25T12:00:00Z"),
+  });
+  try {
+    await connectGmail(first.url, "code-a");
+  } finally {
+    await first.close();
+  }
+
+  const gmailMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-20T12:00:00Z",
+      labels: ["INBOX"],
+      from: "News Weekly <news@example.com>",
+      subject: "This week",
+      listId: "news.example.com",
+      listUnsubscribe: "<https://example.com/leave>",
+    },
+  ]);
+  const second = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain,
+    googleAuth,
+    gmailMail,
+    now: () => new Date("2026-12-25T12:00:00Z"),
+  });
+  try {
+    const deadline = Date.now() + 2000;
+    let inventory = await (await fetch(`${second.url}/api/inventory`)).json();
+    while (inventory.rows.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      inventory = await (await fetch(`${second.url}/api/inventory`)).json();
+    }
+    assert.equal(inventory.rows[0].label, "News Weekly");
+    assert.equal(gmailMail.calls, 1);
+  } finally {
+    await second.close();
+  }
+});
+
 test("offers Sign in with Google from Add Mailbox", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
   const app = await startApp({ dataDir, port: 0, openBrowser: false });
@@ -573,10 +855,19 @@ function fakeGmailMail(
   }>,
 ) {
   return {
+    messages,
     lastSince: "",
+    calls: 0,
+    fail: false,
+    wait: Promise.resolve(),
     async listMessages(input: { since: string }) {
+      this.calls += 1;
       this.lastSince = input.since;
-      return messages;
+      await this.wait;
+      if (this.fail) {
+        throw new Error("scan failed");
+      }
+      return this.messages;
     },
   };
 }

@@ -46,6 +46,36 @@ export async function startApp(options: {
     });
   });
 
+  async function scanMailbox(mailboxId: string) {
+    const mailbox = store.listMailboxes().find((item) => item.id === mailboxId);
+    if (!mailbox) {
+      throw new Error("Mailbox not found");
+    }
+    store.setScanStatus(mailbox.id, "scanning");
+    try {
+      const current = now();
+      const since = mailbox.lastSuccessfulScan ?? firstScanSince(current);
+      const messages =
+        mailbox.provider === "yahoo"
+          ? withoutSkippedYahooFolders(
+              await (
+                options.yahooMail ?? yahooMailForMailbox(keychain, mailbox)
+              ).listMessages({
+                since,
+              }),
+            )
+          : await (options.gmailMail ?? gmailMailForMailbox(keychain, mailbox.id)).listMessages({
+              since,
+            });
+      const rows = classifyMessages(mailbox.address, messages, current);
+      store.saveInventory(mailbox.id, rows, current.toISOString());
+      return rows;
+    } catch (error) {
+      store.setScanStatus(mailbox.id, "failed");
+      throw error;
+    }
+  }
+
   async function handleRequest(
     request: IncomingMessage,
     response: ServerResponse,
@@ -87,6 +117,31 @@ export async function startApp(options: {
       return;
     }
 
+    if (request.method === "GET" && url.pathname === "/api/scan") {
+      send(
+        response,
+        200,
+        "application/json",
+        JSON.stringify({
+          mailboxes: store.listMailboxes().map((mailbox) => ({
+            id: mailbox.id,
+            address: mailbox.address,
+            status: mailbox.scanStatus,
+          })),
+        }),
+      );
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/scan") {
+      const results = [];
+      for (const mailbox of store.listMailboxes()) {
+        results.push(await scanMailbox(mailbox.id));
+      }
+      send(response, 200, "application/json", JSON.stringify({ results }));
+      return;
+    }
+
     const scanMatch = url.pathname.match(/^\/api\/mailboxes\/([^/]+)\/scan$/);
     if (request.method === "POST" && scanMatch) {
       const mailbox = store
@@ -96,23 +151,12 @@ export async function startApp(options: {
         send(response, 404, "application/json", JSON.stringify({ error: "Mailbox not found" }));
         return;
       }
-      const current = now();
-      const since = mailbox.lastSuccessfulScan ?? firstScanSince(current);
-      const messages =
-        mailbox.provider === "yahoo"
-          ? withoutSkippedYahooFolders(
-              await (
-                options.yahooMail ?? yahooMailForMailbox(keychain, mailbox)
-              ).listMessages({
-                since,
-              }),
-            )
-          : await (options.gmailMail ?? gmailMailForMailbox(keychain, mailbox.id)).listMessages({
-              since,
-            });
-      const rows = classifyMessages(mailbox.address, messages, current);
-      store.saveInventory(mailbox.id, rows, current.toISOString());
-      send(response, 200, "application/json", JSON.stringify({ rows }));
+      try {
+        const rows = await scanMailbox(mailbox.id);
+        send(response, 200, "application/json", JSON.stringify({ rows }));
+      } catch {
+        send(response, 500, "application/json", JSON.stringify({ error: "Scan failed" }));
+      }
       return;
     }
 
@@ -204,7 +248,11 @@ export async function startApp(options: {
         response,
         200,
         "text/html; charset=utf-8",
-        appPage(store.listMailboxes(), store.listInventory(now()), store.anyMailboxScanned()),
+        appPage(
+          store.listMailboxes(),
+          store.listInventory(now()),
+          store.anyMailboxScanned(),
+        ),
       );
       return;
     }
@@ -218,9 +266,20 @@ export async function startApp(options: {
     throw new Error("Server did not bind to a TCP port");
   }
 
+  const openScan = (async () => {
+    for (const mailbox of store.listMailboxes()) {
+      try {
+        await scanMailbox(mailbox.id);
+      } catch {
+        // Failed scans keep the previous inventory.
+      }
+    }
+  })();
+
   return {
     url: `http://127.0.0.1:${address.port}`,
     close: async () => {
+      await openScan;
       await close(server);
       store.close();
     },
@@ -238,7 +297,12 @@ function send(
 }
 
 function appPage(
-  mailboxes: { id: string; address: string; scanned: boolean }[],
+  mailboxes: {
+    id: string;
+    address: string;
+    scanned: boolean;
+    scanStatus: string;
+  }[],
   inventory: { label: string; lastSubject: string; mailboxAddress: string; active: boolean }[],
   anyScanned: boolean,
 ): string {
@@ -256,10 +320,11 @@ function appPage(
             .join("")}</tbody>
         </table>`;
   const scanButtons = mailboxes
-    .map(
-      (mailbox) =>
-        `<button type="button" data-scan="${escapeHtml(mailbox.id)}">Scan ${escapeHtml(mailbox.address)}</button>`,
-    )
+    .map((mailbox) => {
+      const status =
+        mailbox.scanStatus === "idle" ? "" : ` (${escapeHtml(mailbox.scanStatus)})`;
+      return `<button type="button" data-scan="${escapeHtml(mailbox.id)}">Scan ${escapeHtml(mailbox.address)}</button>${status}`;
+    })
     .join("");
   const body =
     mailboxes.length === 0
@@ -273,6 +338,7 @@ function appPage(
       : `<main>
       <h1>Mailboxes</h1>
       <ul>${mailboxes.map((mailbox) => `<li>${escapeHtml(mailbox.address)}</li>`).join("")}</ul>
+      <button type="button" id="scan-all">Scan</button>
       ${scanButtons}
       <h2>Subscription inventory</h2>
       ${inventoryHtml}
@@ -308,6 +374,13 @@ function appPage(
       }
       document.getElementById("add").addEventListener("click", addMailbox);
       document.getElementById("google").addEventListener("click", addMailbox);
+      const scanAll = document.getElementById("scan-all");
+      if (scanAll) {
+        scanAll.addEventListener("click", async () => {
+          await fetch("/api/scan", { method: "POST" });
+          window.location.reload();
+        });
+      }
       for (const button of document.querySelectorAll("[data-scan]")) {
         button.addEventListener("click", async () => {
           await fetch("/api/mailboxes/" + button.getAttribute("data-scan") + "/scan", { method: "POST" });

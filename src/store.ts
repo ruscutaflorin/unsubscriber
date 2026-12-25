@@ -9,6 +9,7 @@ export type MailboxRecord = {
   address: string;
   lastSuccessfulScan: string | null;
   scanned: boolean;
+  scanStatus: "idle" | "scanning" | "failed" | "ok";
 };
 
 export function openStore(dataDir: string) {
@@ -19,7 +20,8 @@ export function openStore(dataDir: string) {
       provider TEXT NOT NULL,
       address TEXT NOT NULL UNIQUE,
       last_successful_scan TEXT,
-      scanned INTEGER NOT NULL DEFAULT 0
+      scanned INTEGER NOT NULL DEFAULT 0,
+      scan_status TEXT NOT NULL DEFAULT 'idle'
     );
     CREATE TABLE IF NOT EXISTS subscriptions (
       mailbox_id TEXT NOT NULL,
@@ -34,14 +36,19 @@ export function openStore(dataDir: string) {
       PRIMARY KEY (mailbox_id, identity)
     );
   `);
-
+  try {
+    db.exec("ALTER TABLE mailboxes ADD COLUMN scan_status TEXT NOT NULL DEFAULT 'idle'");
+  } catch {
+    // Existing databases already have the column.
+  }
   return {
     listMailboxes(): MailboxRecord[] {
       return db
         .prepare(
           `SELECT id, provider, address,
                   last_successful_scan AS lastSuccessfulScan,
-                  scanned
+                  scanned,
+                  scan_status AS scanStatus
            FROM mailboxes ORDER BY address`,
         )
         .all()
@@ -53,6 +60,7 @@ export function openStore(dataDir: string) {
             ? String(row.lastSuccessfulScan)
             : null,
           scanned: Boolean(row.scanned),
+          scanStatus: (row.scanStatus as MailboxRecord["scanStatus"]) ?? "idle",
         }));
     },
     saveMailbox(mailbox: Pick<MailboxRecord, "id" | "provider" | "address">) {
@@ -91,8 +99,14 @@ export function openStore(dataDir: string) {
         );
       }
       db.prepare(
-        "UPDATE mailboxes SET last_successful_scan = ?, scanned = 1 WHERE id = ?",
+        "UPDATE mailboxes SET last_successful_scan = ?, scanned = 1, scan_status = 'ok' WHERE id = ?",
       ).run(scannedAt, mailboxId);
+    },
+    setScanStatus(mailboxId: string, scanStatus: MailboxRecord["scanStatus"]) {
+      db.prepare("UPDATE mailboxes SET scan_status = ? WHERE id = ?").run(
+        scanStatus,
+        mailboxId,
+      );
     },
     listInventory(now: Date): InventoryRow[] {
       const day = 24 * 60 * 60 * 1000;
