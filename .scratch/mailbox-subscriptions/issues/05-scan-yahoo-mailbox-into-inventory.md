@@ -6,10 +6,10 @@
 
 **Status:** ready-for-agent
 
-- [ ] A connected Yahoo **Mailbox** can be scanned over IMAP
-- [ ] Yahoo Bulk, Junk, and Trash are not scanned
-- [ ] Yahoo scans use the same classification, identity, **Active**, and **Leave signal** rules as Gmail
-- [ ] The first Yahoo scan looks back one year
-- [ ] The same **Subscription** identity on a Gmail **Mailbox** and a Yahoo **Mailbox** appears as two inventory rows
-- [ ] Yahoo access stays read-only
-- [ ] Tests use a fake Yahoo mail source and the local HTTP API
+- [x] A connected Yahoo **Mailbox** can be scanned over IMAP
+- [x] Yahoo Bulk, Junk, and Trash are not scanned
+- [x] Yahoo scans use the same classification, identity, **Active**, and **Leave signal** rules as Gmail
+- [x] The first Yahoo scan looks back one year
+- [x] The same **Subscription** identity on a Gmail **Mailbox** and a Yahoo **Mailbox** appears as two inventory rows
+- [x] Yahoo access stays read-only
+- [x] Tests use a fake Yahoo mail source and the local HTTP API

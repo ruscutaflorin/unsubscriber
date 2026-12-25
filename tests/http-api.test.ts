@@ -415,6 +415,80 @@ test("shows none found after a scan with no Subscriptions", async () => {
   }
 });
 
+test("keeps the same Subscription on Gmail and Yahoo as two inventory rows", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const now = new Date("2026-12-25T12:00:00Z");
+  const message = {
+    receivedAt: "2026-12-20T12:00:00Z",
+    labels: ["INBOX"],
+    from: "News Weekly <news@example.com>",
+    subject: "This week",
+    listId: "news.example.com",
+    listUnsubscribe: "<https://example.com/leave>",
+  };
+  const yahooMail = {
+    lastSince: "",
+    async listMessages(input: { since: string }) {
+      this.lastSince = input.since;
+      return [
+        message,
+        { ...message, folder: "Bulk", subject: "Bulk copy" },
+        { ...message, folder: "Junk", subject: "Junk copy" },
+        { ...message, folder: "Trash", subject: "Trash copy" },
+      ];
+    },
+  };
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    yahooAuth: fakeYahooAuth({ "owner@yahoo.com": "app-pass-ok" }),
+    gmailMail: fakeGmailMail([message]),
+    yahooMail,
+    now: () => now,
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    await fetch(`${app.url}/api/mailboxes/yahoo/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        address: "owner@yahoo.com",
+        appPassword: "app-pass-ok",
+      }),
+    });
+    const mailboxes = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    for (const mailbox of mailboxes.mailboxes) {
+      const scan = await fetch(`${app.url}/api/mailboxes/${mailbox.id}/scan`, {
+        method: "POST",
+      });
+      assert.equal(scan.status, 200);
+    }
+    assert.equal(yahooMail.lastSince, "2025-12-25T12:00:00.000Z");
+    const inventory = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(inventory.rows.length, 2);
+    assert.deepEqual(
+      inventory.rows.map((row: { mailboxAddress: string }) => row.mailboxAddress).sort(),
+      ["owner@gmail.com", "owner@yahoo.com"],
+    );
+    assert.equal(
+      inventory.rows.every((row: { lastSubject: string }) => row.lastSubject === "This week"),
+      true,
+    );
+  } finally {
+    await app.close();
+  }
+});
+
 test("offers Sign in with Google from Add Mailbox", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
   const app = await startApp({ dataDir, port: 0, openBrowser: false });

@@ -13,6 +13,22 @@ export type GmailMail = {
   listMessages: (input: { since: string }) => Promise<MailMessage[]>;
 };
 
+export type YahooMailMessage = MailMessage & { folder?: string };
+
+export type YahooMail = {
+  listMessages: (input: { since: string }) => Promise<YahooMailMessage[]>;
+};
+
+const skippedYahooFolders = new Set(["bulk", "junk", "trash"]);
+
+export function withoutSkippedYahooFolders(
+  messages: YahooMailMessage[],
+): MailMessage[] {
+  return messages.filter(
+    (message) => !skippedYahooFolders.has((message.folder ?? "").toLowerCase()),
+  );
+}
+
 export type InventoryRow = {
   mailboxAddress: string;
   identity: string;

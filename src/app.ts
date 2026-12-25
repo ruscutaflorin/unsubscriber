@@ -4,9 +4,16 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { gmailMailForMailbox } from "./gmail-mail.ts";
 import { googleAuthFromEnv, type GoogleAuth } from "./google-auth.ts";
 import { macOsKeychain, type Keychain } from "./keychain.ts";
-import { classifyMessages, firstScanSince, type GmailMail } from "./scan.ts";
+import {
+  classifyMessages,
+  firstScanSince,
+  withoutSkippedYahooFolders,
+  type GmailMail,
+  type YahooMail,
+} from "./scan.ts";
 import { openStore } from "./store.ts";
 import { yahooImapAuth, type YahooAuth } from "./yahoo-auth.ts";
+import { yahooMailForMailbox } from "./yahoo-mail.ts";
 
 export type AppHandle = {
   url: string;
@@ -21,6 +28,7 @@ export async function startApp(options: {
   googleAuth?: GoogleAuth;
   yahooAuth?: YahooAuth;
   gmailMail?: GmailMail;
+  yahooMail?: YahooMail;
   now?: () => Date;
 }): Promise<AppHandle> {
   await mkdir(options.dataDir, { recursive: true });
@@ -90,8 +98,18 @@ export async function startApp(options: {
       }
       const current = now();
       const since = mailbox.lastSuccessfulScan ?? firstScanSince(current);
-      const gmailMail = options.gmailMail ?? gmailMailForMailbox(keychain, mailbox.id);
-      const messages = await gmailMail.listMessages({ since });
+      const messages =
+        mailbox.provider === "yahoo"
+          ? withoutSkippedYahooFolders(
+              await (
+                options.yahooMail ?? yahooMailForMailbox(keychain, mailbox)
+              ).listMessages({
+                since,
+              }),
+            )
+          : await (options.gmailMail ?? gmailMailForMailbox(keychain, mailbox.id)).listMessages({
+              since,
+            });
       const rows = classifyMessages(mailbox.address, messages, current);
       store.saveInventory(mailbox.id, rows, current.toISOString());
       send(response, 200, "application/json", JSON.stringify({ rows }));
