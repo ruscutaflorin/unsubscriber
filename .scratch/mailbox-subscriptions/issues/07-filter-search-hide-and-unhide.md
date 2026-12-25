@@ -6,12 +6,12 @@
 
 **Status:** ready-for-agent
 
-- [ ] The default view is a combined inventory across **Mailboxes**
-- [ ] The owner can filter by **Mailbox**
-- [ ] The owner can filter by **Active** versus not
-- [ ] The owner can search by list name or From
-- [ ] Hiding a row removes it from the default list without deleting the **Mailbox**
-- [ ] **Hidden** rows stay out of the default list
-- [ ] A Hidden filter shows **Hidden** rows
-- [ ] A **Hidden** row can be unhidden
-- [ ] Tests cover filter, search, hide, and unhide at the local HTTP API and in the UI behaviour those endpoints drive
+- [x] The default view is a combined inventory across **Mailboxes**
+- [x] The owner can filter by **Mailbox**
+- [x] The owner can filter by **Active** versus not
+- [x] The owner can search by list name or From
+- [x] Hiding a row removes it from the default list without deleting the **Mailbox**
+- [x] **Hidden** rows stay out of the default list
+- [x] A Hidden filter shows **Hidden** rows
+- [x] A **Hidden** row can be unhidden
+- [x] Tests cover filter, search, hide, and unhide at the local HTTP API and in the UI behaviour those endpoints drive

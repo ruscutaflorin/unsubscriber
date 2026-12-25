@@ -41,6 +41,7 @@ export type InventoryRow = {
   listUnsubscribe: string | null;
   listUnsubscribePost: string | null;
   bodyLeaveLink: boolean;
+  hidden?: boolean;
 };
 
 const day = 24 * 60 * 60 * 1000;

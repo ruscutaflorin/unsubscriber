@@ -33,11 +33,17 @@ export function openStore(dataDir: string) {
       list_unsubscribe TEXT,
       list_unsubscribe_post TEXT,
       body_leave_link INTEGER NOT NULL,
+      hidden INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (mailbox_id, identity)
     );
   `);
   try {
     db.exec("ALTER TABLE mailboxes ADD COLUMN scan_status TEXT NOT NULL DEFAULT 'idle'");
+  } catch {
+    // Existing databases already have the column.
+  }
+  try {
+    db.exec("ALTER TABLE subscriptions ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0");
   } catch {
     // Existing databases already have the column.
   }
@@ -116,7 +122,7 @@ export function openStore(dataDir: string) {
                   last_subject AS lastSubject, first_seen AS firstSeen,
                   last_seen AS lastSeen, list_unsubscribe AS listUnsubscribe,
                   list_unsubscribe_post AS listUnsubscribePost,
-                  body_leave_link AS bodyLeaveLink
+                  body_leave_link AS bodyLeaveLink, hidden
            FROM subscriptions
            JOIN mailboxes ON mailboxes.id = subscriptions.mailbox_id
            ORDER BY last_seen DESC`,
@@ -145,8 +151,17 @@ export function openStore(dataDir: string) {
           listUnsubscribe,
           listUnsubscribePost,
           bodyLeaveLink,
+          hidden: Boolean(row.hidden),
         };
       });
+    },
+    setHidden(mailboxAddress: string, identity: string, hidden: boolean) {
+      db.prepare(
+        `UPDATE subscriptions
+         SET hidden = ?
+         WHERE identity = ?
+           AND mailbox_id = (SELECT id FROM mailboxes WHERE address = ?)`,
+      ).run(hidden ? 1 : 0, identity, mailboxAddress);
     },
     anyMailboxScanned(): boolean {
       const row = db

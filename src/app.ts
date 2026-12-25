@@ -12,6 +12,7 @@ import {
   type YahooMail,
 } from "./scan.ts";
 import { openStore } from "./store.ts";
+import type { InventoryRow } from "./scan.ts";
 import { yahooImapAuth, type YahooAuth } from "./yahoo-auth.ts";
 import { yahooMailForMailbox } from "./yahoo-mail.ts";
 
@@ -165,8 +166,37 @@ export async function startApp(options: {
         response,
         200,
         "application/json",
-        JSON.stringify({ rows: store.listInventory(now()) }),
+        JSON.stringify({
+          rows: filterInventory(store.listInventory(now()), url.searchParams),
+        }),
       );
+      return;
+    }
+
+    if (
+      request.method === "POST" &&
+      (url.pathname === "/api/inventory/hide" ||
+        url.pathname === "/api/inventory/unhide")
+    ) {
+      const payload = (await readJson(request)) as {
+        mailboxAddress?: string;
+        identity?: string;
+      };
+      if (!payload.mailboxAddress || !payload.identity) {
+        send(
+          response,
+          400,
+          "application/json",
+          JSON.stringify({ error: "Mailbox and Subscription identity are required" }),
+        );
+        return;
+      }
+      store.setHidden(
+        payload.mailboxAddress,
+        payload.identity,
+        url.pathname.endsWith("/hide"),
+      );
+      send(response, 200, "application/json", JSON.stringify({ ok: true }));
       return;
     }
 
@@ -250,8 +280,9 @@ export async function startApp(options: {
         "text/html; charset=utf-8",
         appPage(
           store.listMailboxes(),
-          store.listInventory(now()),
+          filterInventory(store.listInventory(now()), url.searchParams),
           store.anyMailboxScanned(),
+          url.searchParams,
         ),
       );
       return;
@@ -303,19 +334,28 @@ function appPage(
     scanned: boolean;
     scanStatus: string;
   }[],
-  inventory: { label: string; lastSubject: string; mailboxAddress: string; active: boolean }[],
+  inventory: {
+    label: string;
+    lastSubject: string;
+    mailboxAddress: string;
+    identity: string;
+    active: boolean;
+    hidden?: boolean;
+  }[],
   anyScanned: boolean,
+  filters: URLSearchParams,
 ): string {
+  const hiddenView = filters.get("hidden") === "true";
   const inventoryHtml = !anyScanned
     ? `<p>Not scanned yet.</p>`
     : inventory.length === 0
       ? `<p>None found.</p>`
       : `<table>
-          <thead><tr><th>Subscription</th><th>Mailbox</th><th>Last subject</th><th>Active</th></tr></thead>
+          <thead><tr><th>Subscription</th><th>Mailbox</th><th>Last subject</th><th>Active</th><th></th></tr></thead>
           <tbody>${inventory
             .map(
               (row) =>
-                `<tr><td>${escapeHtml(row.label)}</td><td>${escapeHtml(row.mailboxAddress)}</td><td>${escapeHtml(row.lastSubject)}</td><td>${row.active ? "Active" : "Inactive"}</td></tr>`,
+                `<tr><td>${escapeHtml(row.label)}</td><td>${escapeHtml(row.mailboxAddress)}</td><td>${escapeHtml(row.lastSubject)}</td><td>${row.active ? "Active" : "Inactive"}</td><td><button type="button" data-hide="${hiddenView ? "unhide" : "hide"}" data-mailbox="${escapeHtml(row.mailboxAddress)}" data-identity="${escapeHtml(row.identity)}">${hiddenView ? "Unhide" : "Hide"}</button></td></tr>`,
             )
             .join("")}</tbody>
         </table>`;
@@ -341,6 +381,20 @@ function appPage(
       <button type="button" id="scan-all">Scan</button>
       ${scanButtons}
       <h2>Subscription inventory</h2>
+      <form method="get" action="/">
+        <p>Filter</p>
+        <p><input name="mailbox" placeholder="Mailbox" value="${escapeHtml(filters.get("mailbox") ?? "")}"></p>
+        <p>
+          <select name="active">
+            <option value="">Active and inactive</option>
+            <option value="true"${filters.get("active") === "true" ? " selected" : ""}>Active</option>
+            <option value="false"${filters.get("active") === "false" ? " selected" : ""}>Inactive</option>
+          </select>
+        </p>
+        <p>Search <input name="q" value="${escapeHtml(filters.get("q") ?? "")}"></p>
+        <p><label><input type="checkbox" name="hidden" value="true"${hiddenView ? " checked" : ""}> Hidden</label></p>
+        <button type="submit">Apply</button>
+      </form>
       ${inventoryHtml}
       <button type="button" id="add">Add Mailbox</button>
       <p><button type="button" id="google">Sign in with Google</button></p>
@@ -381,6 +435,19 @@ function appPage(
           window.location.reload();
         });
       }
+      for (const button of document.querySelectorAll("[data-hide]")) {
+        button.addEventListener("click", async () => {
+          await fetch("/api/inventory/" + button.getAttribute("data-hide"), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              mailboxAddress: button.getAttribute("data-mailbox"),
+              identity: button.getAttribute("data-identity"),
+            }),
+          });
+          window.location.reload();
+        });
+      }
       for (const button of document.querySelectorAll("[data-scan]")) {
         button.addEventListener("click", async () => {
           await fetch("/api/mailboxes/" + button.getAttribute("data-scan") + "/scan", { method: "POST" });
@@ -408,6 +475,35 @@ function appPage(
     </script>
   </body>
 </html>`;
+}
+
+function filterInventory(rows: InventoryRow[], filters: URLSearchParams) {
+  const mailbox = filters.get("mailbox");
+  const active = filters.get("active");
+  const query = (filters.get("q") ?? "").toLowerCase();
+  const hidden = filters.get("hidden") === "true";
+  return rows.filter((row) => {
+    if (Boolean(row.hidden) !== hidden) {
+      return false;
+    }
+    if (mailbox && row.mailboxAddress !== mailbox) {
+      return false;
+    }
+    if (active === "true" && !row.active) {
+      return false;
+    }
+    if (active === "false" && row.active) {
+      return false;
+    }
+    if (
+      query &&
+      !row.label.toLowerCase().includes(query) &&
+      !row.identity.toLowerCase().includes(query)
+    ) {
+      return false;
+    }
+    return true;
+  });
 }
 
 function yahooForm(): string {

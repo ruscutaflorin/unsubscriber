@@ -771,6 +771,148 @@ test("refreshes every connected Mailbox when the app opens", async () => {
   }
 });
 
+test("filters, searches, hides, and unhides Subscription inventory rows", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const gmailMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-20T12:00:00Z",
+      labels: ["INBOX"],
+      from: "News Weekly <news@example.com>",
+      subject: "This week",
+      listId: "news.example.com",
+      listUnsubscribe: "<https://example.com/leave>",
+    },
+    {
+      receivedAt: "2026-08-01T12:00:00Z",
+      labels: ["INBOX"],
+      from: "Old List <old@example.com>",
+      subject: "Old issue",
+      listUnsubscribe: "<mailto:leave@example.com>",
+    },
+  ]);
+  const yahooMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-18T12:00:00Z",
+      labels: ["INBOX"],
+      from: "Yahoo Digest <digest@example.com>",
+      subject: "Digest",
+      listId: "digest.example.com",
+      listUnsubscribe: "<https://example.com/digest>",
+    },
+  ]);
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    yahooAuth: fakeYahooAuth({ "owner@yahoo.com": "app-pass-ok" }),
+    gmailMail,
+    yahooMail,
+    now: () => new Date("2026-12-25T12:00:00Z"),
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    await fetch(`${app.url}/api/mailboxes/yahoo/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        address: "owner@yahoo.com",
+        appPassword: "app-pass-ok",
+      }),
+    });
+    await fetch(`${app.url}/api/scan`, { method: "POST" });
+
+    const all = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(all.rows.length, 3);
+
+    const gmailOnly = await (
+      await fetch(`${app.url}/api/inventory?mailbox=owner@gmail.com`)
+    ).json();
+    assert.deepEqual(
+      gmailOnly.rows.map((row: { label: string }) => row.label),
+      ["News Weekly", "Old List"],
+    );
+
+    const active = await (
+      await fetch(`${app.url}/api/inventory?active=true`)
+    ).json();
+    assert.equal(
+      active.rows.every((row: { active: boolean }) => row.active),
+      true,
+    );
+    const inactive = await (
+      await fetch(`${app.url}/api/inventory?active=false`)
+    ).json();
+    assert.deepEqual(
+      inactive.rows.map((row: { label: string }) => row.label),
+      ["Old List"],
+    );
+
+    const search = await (
+      await fetch(`${app.url}/api/inventory?q=digest`)
+    ).json();
+    assert.deepEqual(
+      search.rows.map((row: { label: string }) => row.label),
+      ["Yahoo Digest"],
+    );
+
+    const hide = await fetch(`${app.url}/api/inventory/hide`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mailboxAddress: "owner@gmail.com",
+        identity: "news.example.com",
+      }),
+    });
+    assert.equal(hide.status, 200);
+    const visible = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(
+      visible.rows.some((row: { label: string }) => row.label === "News Weekly"),
+      false,
+    );
+    const hidden = await (
+      await fetch(`${app.url}/api/inventory?hidden=true`)
+    ).json();
+    assert.deepEqual(
+      hidden.rows.map((row: { label: string }) => row.label),
+      ["News Weekly"],
+    );
+    const htmlHidden = await (await fetch(`${app.url}/?hidden=true`)).text();
+    assert.match(htmlHidden, /News Weekly/);
+    assert.match(htmlHidden, /Unhide/);
+
+    const unhide = await fetch(`${app.url}/api/inventory/unhide`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mailboxAddress: "owner@gmail.com",
+        identity: "news.example.com",
+      }),
+    });
+    assert.equal(unhide.status, 200);
+    const restored = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(
+      restored.rows.some((row: { label: string }) => row.label === "News Weekly"),
+      true,
+    );
+
+    const html = await (await fetch(`${app.url}/`)).text();
+    assert.match(html, /Filter/);
+    assert.match(html, /Search/);
+    assert.match(html, /Hide/);
+  } finally {
+    await app.close();
+  }
+});
+
 test("offers Sign in with Google from Add Mailbox", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
   const app = await startApp({ dataDir, port: 0, openBrowser: false });
