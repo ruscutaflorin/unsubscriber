@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { gmailMailForMailbox } from "./gmail-mail.ts";
 import { googleAuthFromEnv, type GoogleAuth } from "./google-auth.ts";
 import { macOsKeychain, type Keychain } from "./keychain.ts";
+import { classifyMessages, firstScanSince, type GmailMail } from "./scan.ts";
 import { openStore } from "./store.ts";
 import { yahooImapAuth, type YahooAuth } from "./yahoo-auth.ts";
 
@@ -18,12 +20,15 @@ export async function startApp(options: {
   keychain?: Keychain;
   googleAuth?: GoogleAuth;
   yahooAuth?: YahooAuth;
+  gmailMail?: GmailMail;
+  now?: () => Date;
 }): Promise<AppHandle> {
   await mkdir(options.dataDir, { recursive: true });
   const store = openStore(options.dataDir);
   const keychain = options.keychain ?? macOsKeychain();
   const googleAuth = options.googleAuth ?? googleAuthFromEnv();
   const yahooAuth = options.yahooAuth ?? yahooImapAuth();
+  const now = options.now ?? (() => new Date());
   const pendingStates = new Set<string>();
 
   const server = createServer((request, response) => {
@@ -44,7 +49,13 @@ export async function startApp(options: {
         response,
         200,
         "application/json",
-        JSON.stringify({ mailboxes: store.listMailboxes() }),
+        JSON.stringify({
+          mailboxes: store.listMailboxes().map(({ id, provider, address }) => ({
+            id,
+            provider,
+            address,
+          })),
+        }),
       );
       return;
     }
@@ -64,6 +75,35 @@ export async function startApp(options: {
         JSON.stringify({
           authorizationUrl: googleAuth.createAuthorizationUrl(state, redirectUri),
         }),
+      );
+      return;
+    }
+
+    const scanMatch = url.pathname.match(/^\/api\/mailboxes\/([^/]+)\/scan$/);
+    if (request.method === "POST" && scanMatch) {
+      const mailbox = store
+        .listMailboxes()
+        .find((item) => item.id === scanMatch[1]);
+      if (!mailbox) {
+        send(response, 404, "application/json", JSON.stringify({ error: "Mailbox not found" }));
+        return;
+      }
+      const current = now();
+      const since = mailbox.lastSuccessfulScan ?? firstScanSince(current);
+      const gmailMail = options.gmailMail ?? gmailMailForMailbox(keychain, mailbox.id);
+      const messages = await gmailMail.listMessages({ since });
+      const rows = classifyMessages(mailbox.address, messages, current);
+      store.saveInventory(mailbox.id, rows, current.toISOString());
+      send(response, 200, "application/json", JSON.stringify({ rows }));
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/inventory") {
+      send(
+        response,
+        200,
+        "application/json",
+        JSON.stringify({ rows: store.listInventory(now()) }),
       );
       return;
     }
@@ -142,7 +182,12 @@ export async function startApp(options: {
       request.method === "GET" &&
       (url.pathname === "/" || url.pathname === "/index.html")
     ) {
-      send(response, 200, "text/html; charset=utf-8", appPage(store.listMailboxes()));
+      send(
+        response,
+        200,
+        "text/html; charset=utf-8",
+        appPage(store.listMailboxes(), store.listInventory(now()), store.anyMailboxScanned()),
+      );
       return;
     }
 
@@ -174,7 +219,30 @@ function send(
   response.end(body);
 }
 
-function appPage(mailboxes: { address: string }[]): string {
+function appPage(
+  mailboxes: { id: string; address: string; scanned: boolean }[],
+  inventory: { label: string; lastSubject: string; mailboxAddress: string; active: boolean }[],
+  anyScanned: boolean,
+): string {
+  const inventoryHtml = !anyScanned
+    ? `<p>Not scanned yet.</p>`
+    : inventory.length === 0
+      ? `<p>None found.</p>`
+      : `<table>
+          <thead><tr><th>Subscription</th><th>Mailbox</th><th>Last subject</th><th>Active</th></tr></thead>
+          <tbody>${inventory
+            .map(
+              (row) =>
+                `<tr><td>${escapeHtml(row.label)}</td><td>${escapeHtml(row.mailboxAddress)}</td><td>${escapeHtml(row.lastSubject)}</td><td>${row.active ? "Active" : "Inactive"}</td></tr>`,
+            )
+            .join("")}</tbody>
+        </table>`;
+  const scanButtons = mailboxes
+    .map(
+      (mailbox) =>
+        `<button type="button" data-scan="${escapeHtml(mailbox.id)}">Scan ${escapeHtml(mailbox.address)}</button>`,
+    )
+    .join("");
   const body =
     mailboxes.length === 0
       ? `<main class="empty">
@@ -187,6 +255,9 @@ function appPage(mailboxes: { address: string }[]): string {
       : `<main>
       <h1>Mailboxes</h1>
       <ul>${mailboxes.map((mailbox) => `<li>${escapeHtml(mailbox.address)}</li>`).join("")}</ul>
+      ${scanButtons}
+      <h2>Subscription inventory</h2>
+      ${inventoryHtml}
       <button type="button" id="add">Add Mailbox</button>
       <p><button type="button" id="google">Sign in with Google</button></p>
       ${yahooForm()}
@@ -219,6 +290,12 @@ function appPage(mailboxes: { address: string }[]): string {
       }
       document.getElementById("add").addEventListener("click", addMailbox);
       document.getElementById("google").addEventListener("click", addMailbox);
+      for (const button of document.querySelectorAll("[data-scan]")) {
+        button.addEventListener("click", async () => {
+          await fetch("/api/mailboxes/" + button.getAttribute("data-scan") + "/scan", { method: "POST" });
+          window.location.reload();
+        });
+      }
       document.getElementById("yahoo").addEventListener("submit", async (event) => {
         event.preventDefault();
         const form = event.target;

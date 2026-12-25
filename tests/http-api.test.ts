@@ -297,6 +297,124 @@ test("offers a Yahoo email and app password form", async () => {
   }
 });
 
+test("scans a Gmail Mailbox into the Subscription inventory", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const now = new Date("2026-12-25T12:00:00Z");
+  const gmailMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-20T12:00:00Z",
+      labels: ["INBOX"],
+      from: "News Weekly <news@example.com>",
+      subject: "This week",
+      listId: "news.example.com",
+      listUnsubscribe: "<https://example.com/leave>",
+      listUnsubscribePost: "List-Unsubscribe=One-Click",
+      body: "hello",
+    },
+    {
+      receivedAt: "2026-08-01T12:00:00Z",
+      labels: ["INBOX"],
+      from: "Old List <old@example.com>",
+      subject: "Old issue",
+      listUnsubscribe: "<mailto:leave@example.com>",
+      body: "old",
+    },
+    {
+      receivedAt: "2026-12-21T12:00:00Z",
+      labels: ["SPAM"],
+      from: "Spam List <spam@example.com>",
+      subject: "Spam",
+      listId: "spam.example.com",
+      body: "spam",
+    },
+    {
+      receivedAt: "2026-12-22T12:00:00Z",
+      labels: ["INBOX"],
+      from: "Receipts <receipts@example.com>",
+      subject: "Your receipt",
+      body: "Click here to unsubscribe",
+    },
+  ]);
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    gmailMail,
+    now: () => now,
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    const mailboxes = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    const scan = await fetch(
+      `${app.url}/api/mailboxes/${mailboxes.mailboxes[0].id}/scan`,
+      { method: "POST" },
+    );
+    assert.equal(scan.status, 200);
+    assert.equal(gmailMail.lastSince, "2025-12-25T12:00:00.000Z");
+
+    const inventory = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(inventory.rows.length, 2);
+    assert.deepEqual(
+      inventory.rows.map((row: { label: string }) => row.label),
+      ["News Weekly", "Old List"],
+    );
+    assert.equal(inventory.rows[0].mailboxAddress, "owner@gmail.com");
+    assert.equal(inventory.rows[0].lastSubject, "This week");
+    assert.equal(inventory.rows[0].active, true);
+    assert.equal(inventory.rows[0].leaveSignalFound, true);
+    assert.equal(inventory.rows[1].active, false);
+    assert.equal(JSON.stringify(inventory).includes("hello"), false);
+
+    const html = await (await fetch(`${app.url}/`)).text();
+    assert.match(html, /News Weekly/);
+    assert.match(html, /This week/);
+  } finally {
+    await app.close();
+  }
+});
+
+test("shows none found after a scan with no Subscriptions", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    gmailMail: fakeGmailMail([]),
+    now: () => new Date("2026-12-25T12:00:00Z"),
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    const before = await (await fetch(`${app.url}/`)).text();
+    assert.match(before, /not scanned yet/i);
+    const mailboxes = await (await fetch(`${app.url}/api/mailboxes`)).json();
+    await fetch(`${app.url}/api/mailboxes/${mailboxes.mailboxes[0].id}/scan`, {
+      method: "POST",
+    });
+    const after = await (await fetch(`${app.url}/`)).text();
+    assert.match(after, /none found/i);
+  } finally {
+    await app.close();
+  }
+});
+
 test("offers Sign in with Google from Add Mailbox", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
   const app = await startApp({ dataDir, port: 0, openBrowser: false });
@@ -364,6 +482,27 @@ function memoryKeychain() {
     },
     async get(account: string) {
       return secrets.get(account) ?? null;
+    },
+  };
+}
+
+function fakeGmailMail(
+  messages: Array<{
+    receivedAt: string;
+    labels: string[];
+    from: string;
+    subject: string;
+    listId?: string;
+    listUnsubscribe?: string;
+    listUnsubscribePost?: string;
+    body?: string;
+  }>,
+) {
+  return {
+    lastSince: "",
+    async listMessages(input: { since: string }) {
+      this.lastSince = input.since;
+      return messages;
     },
   };
 }

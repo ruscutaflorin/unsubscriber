@@ -1,10 +1,14 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import type { InventoryRow } from "./scan.ts";
+
 export type MailboxRecord = {
   id: string;
   provider: "gmail" | "yahoo";
   address: string;
+  lastSuccessfulScan: string | null;
+  scanned: boolean;
 };
 
 export function openStore(dataDir: string) {
@@ -13,24 +17,128 @@ export function openStore(dataDir: string) {
     CREATE TABLE IF NOT EXISTS mailboxes (
       id TEXT PRIMARY KEY,
       provider TEXT NOT NULL,
-      address TEXT NOT NULL UNIQUE
-    )
+      address TEXT NOT NULL UNIQUE,
+      last_successful_scan TEXT,
+      scanned INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      mailbox_id TEXT NOT NULL,
+      identity TEXT NOT NULL,
+      label TEXT NOT NULL,
+      last_subject TEXT NOT NULL,
+      first_seen TEXT NOT NULL,
+      last_seen TEXT NOT NULL,
+      list_unsubscribe TEXT,
+      list_unsubscribe_post TEXT,
+      body_leave_link INTEGER NOT NULL,
+      PRIMARY KEY (mailbox_id, identity)
+    );
   `);
 
   return {
     listMailboxes(): MailboxRecord[] {
       return db
         .prepare(
-          "SELECT id, provider, address FROM mailboxes ORDER BY address",
+          `SELECT id, provider, address,
+                  last_successful_scan AS lastSuccessfulScan,
+                  scanned
+           FROM mailboxes ORDER BY address`,
         )
-        .all() as MailboxRecord[];
+        .all()
+        .map((row) => ({
+          id: String(row.id),
+          provider: row.provider as MailboxRecord["provider"],
+          address: String(row.address),
+          lastSuccessfulScan: row.lastSuccessfulScan
+            ? String(row.lastSuccessfulScan)
+            : null,
+          scanned: Boolean(row.scanned),
+        }));
     },
-    saveMailbox(mailbox: MailboxRecord) {
+    saveMailbox(mailbox: Pick<MailboxRecord, "id" | "provider" | "address">) {
       db.prepare(
         `INSERT INTO mailboxes (id, provider, address)
          VALUES (?, ?, ?)
          ON CONFLICT(address) DO UPDATE SET id = excluded.id, provider = excluded.provider`,
       ).run(mailbox.id, mailbox.provider, mailbox.address);
+    },
+    saveInventory(mailboxId: string, rows: InventoryRow[], scannedAt: string) {
+      const insert = db.prepare(
+        `INSERT INTO subscriptions (
+           mailbox_id, identity, label, last_subject, first_seen, last_seen,
+           list_unsubscribe, list_unsubscribe_post, body_leave_link
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(mailbox_id, identity) DO UPDATE SET
+           label = excluded.label,
+           last_subject = excluded.last_subject,
+           first_seen = min(subscriptions.first_seen, excluded.first_seen),
+           last_seen = excluded.last_seen,
+           list_unsubscribe = excluded.list_unsubscribe,
+           list_unsubscribe_post = excluded.list_unsubscribe_post,
+           body_leave_link = excluded.body_leave_link`,
+      );
+      for (const row of rows) {
+        insert.run(
+          mailboxId,
+          row.identity,
+          row.label,
+          row.lastSubject,
+          row.firstSeen,
+          row.lastSeen,
+          row.listUnsubscribe,
+          row.listUnsubscribePost,
+          row.bodyLeaveLink ? 1 : 0,
+        );
+      }
+      db.prepare(
+        "UPDATE mailboxes SET last_successful_scan = ?, scanned = 1 WHERE id = ?",
+      ).run(scannedAt, mailboxId);
+    },
+    listInventory(now: Date): InventoryRow[] {
+      const day = 24 * 60 * 60 * 1000;
+      const rows = db
+        .prepare(
+          `SELECT mailboxes.address AS mailboxAddress, identity, label,
+                  last_subject AS lastSubject, first_seen AS firstSeen,
+                  last_seen AS lastSeen, list_unsubscribe AS listUnsubscribe,
+                  list_unsubscribe_post AS listUnsubscribePost,
+                  body_leave_link AS bodyLeaveLink
+           FROM subscriptions
+           JOIN mailboxes ON mailboxes.id = subscriptions.mailbox_id
+           ORDER BY last_seen DESC`,
+        )
+        .all() as Array<Record<string, unknown>>;
+      return rows.map((row) => {
+        const lastSeen = String(row.lastSeen);
+        const bodyLeaveLink = Boolean(row.bodyLeaveLink);
+        const listUnsubscribe = row.listUnsubscribe
+          ? String(row.listUnsubscribe)
+          : null;
+        const listUnsubscribePost = row.listUnsubscribePost
+          ? String(row.listUnsubscribePost)
+          : null;
+        return {
+          mailboxAddress: String(row.mailboxAddress),
+          identity: String(row.identity),
+          label: String(row.label),
+          lastSubject: String(row.lastSubject),
+          firstSeen: String(row.firstSeen),
+          lastSeen,
+          active: now.getTime() - Date.parse(lastSeen) <= 90 * day,
+          leaveSignalFound: Boolean(
+            listUnsubscribe || listUnsubscribePost || bodyLeaveLink,
+          ),
+          listUnsubscribe,
+          listUnsubscribePost,
+          bodyLeaveLink,
+        };
+      });
+    },
+    anyMailboxScanned(): boolean {
+      const row = db
+        .prepare("SELECT COUNT(*) AS count FROM mailboxes WHERE scanned = 1")
+        .get() as { count: number };
+      return row.count > 0;
     },
     close() {
       db.close();
