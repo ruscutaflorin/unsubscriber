@@ -67,7 +67,57 @@ export function gmailMailForMailbox(
       onProgress?.({ scanned: orderedIds.length, total: orderedIds.length });
       return qualifying.map((message) => toMailMessage(message, fullById.get(message.id)));
     },
+    async deleteFromSender(fromAddress) {
+      const secret = await keychain.get(mailboxId);
+      if (!secret) {
+        throw new Error("Gmail Mailbox needs reconnect");
+      }
+      const session = await openSession(keychain, mailboxId, secret);
+      const ids = await listIds(session, `from:${quoteQuery(fromAddress)} -in:trash`);
+      for (let index = 0; index < ids.length; index += 1000) {
+        const batch = ids.slice(index, index + 1000);
+        await gmailFetch(
+          session,
+          new URL("https://gmail.googleapis.com/gmail/v1/users/me/messages/batchModify"),
+          "trash",
+          50,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ids: batch,
+              addLabelIds: ["TRASH"],
+              removeLabelIds: ["INBOX"],
+            }),
+          },
+        );
+      }
+      return { deleted: ids.length };
+    },
+    async fromAddressForIdentity(identity) {
+      const secret = await keychain.get(mailboxId);
+      if (!secret) {
+        throw new Error("Gmail Mailbox needs reconnect");
+      }
+      const session = await openSession(keychain, mailboxId, secret);
+      const listId = identity.match(/<([^>]+)>/)?.[1] ?? identity;
+      const query = /^[^\s@]+@[^\s@]+$/.test(identity)
+        ? `from:${quoteQuery(identity)} -in:trash`
+        : `list:${quoteQuery(listId)} -in:trash`;
+      const ids = await listIds(session, query);
+      if (ids.length === 0) {
+        return "";
+      }
+      const [message] = await getMessages(session, [ids[0]], "metadata");
+      const from = headerMap(message).get("from") ?? "";
+      const match = from.match(/<([^>]+)>/);
+      return match?.[1] ?? from.trim();
+    },
   };
+}
+
+function quoteQuery(value: string): string {
+  return `"${value.replaceAll('"', "")}"`;
 }
 
 type GmailSession = {

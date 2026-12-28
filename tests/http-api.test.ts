@@ -1177,6 +1177,72 @@ test("serves the HUD console on production /", async () => {
   }
 });
 
+test("deletes all emails from a Subscription sender after confirmation", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "unsubscriber-"));
+  const gmailMail = fakeGmailMail([
+    {
+      receivedAt: "2026-12-20T12:00:00Z",
+      labels: ["INBOX"],
+      from: "News Weekly <news@example.com>",
+      subject: "This week",
+      listId: "news.example.com",
+      listUnsubscribe: "<https://example.com/leave>",
+    },
+  ]);
+  const app = await startApp({
+    dataDir,
+    port: 0,
+    openBrowser: false,
+    keychain: memoryKeychain(),
+    googleAuth: fakeGoogleAuth({
+      "code-a": {
+        address: "owner@gmail.com",
+        accessToken: "access-a",
+        refreshToken: "refresh-a",
+      },
+    }),
+    gmailMail,
+    now: () => new Date("2026-12-25T12:00:00Z"),
+  });
+
+  try {
+    await connectGmail(app.url, "code-a");
+    await fetch(`${app.url}/api/scan`, { method: "POST" });
+
+    const html = await (await fetch(`${app.url}/`)).text();
+    const newsRow = html.match(
+      /<tr>(?:(?!<\/tr>).)*news.example.com(?:(?!<\/tr>).)*<\/tr>/,
+    )?.[0];
+    assert.ok(newsRow);
+    assert.match(newsRow, /Delete emails/);
+    assert.ok(
+      newsRow.indexOf("Delete emails") < newsRow.indexOf("<select data-leave-uris>"),
+    );
+    assert.match(html, /data-confirm-delete/);
+    assert.match(html, /moved to Trash/);
+
+    const deleted = await fetch(`${app.url}/api/inventory/delete-sender`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        mailboxAddress: "owner@gmail.com",
+        identity: "news.example.com",
+      }),
+    });
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(await deleted.json(), { deleted: 1 });
+    assert.deepEqual(gmailMail.deletedSenders, ["news@example.com"]);
+
+    const inventory = await (await fetch(`${app.url}/api/inventory`)).json();
+    assert.equal(
+      inventory.rows.some((row: { identity: string }) => row.identity === "news.example.com"),
+      false,
+    );
+  } finally {
+    await app.close();
+  }
+});
+
 async function connectGmail(appUrl: string, code: string) {
   const start = await fetch(`${appUrl}/api/mailboxes/gmail/connect`, {
     method: "POST",
@@ -1241,6 +1307,7 @@ function fakeGmailMail(
     lastSince: "",
     calls: 0,
     fail: false,
+    deletedSenders: [] as string[],
     wait: Promise.resolve(),
     partial: undefined as
       | {
@@ -1278,6 +1345,13 @@ function fakeGmailMail(
       }
       return this.messages;
     },
+    async deleteFromSender(fromAddress: string) {
+      this.deletedSenders.push(fromAddress);
+      return { deleted: 1 };
+    },
+    async fromAddressForIdentity(identity: string) {
+      return identity.includes("@") ? identity : "news@example.com";
+    },
   };
 }
 
@@ -1294,7 +1368,7 @@ function fakeGoogleAuth(
       url.searchParams.set("redirect_uri", redirectUri);
       url.searchParams.set(
         "scope",
-        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.modify",
       );
       return url.toString();
     },
