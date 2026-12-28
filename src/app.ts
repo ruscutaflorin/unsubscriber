@@ -7,14 +7,10 @@ import { macOsKeychain, type Keychain } from "./keychain.ts";
 import {
   classifyMessages,
   firstScanSince,
-  withoutSkippedYahooFolders,
   type GmailMail,
-  type YahooMail,
 } from "./scan.ts";
 import { openStore } from "./store.ts";
 import type { InventoryRow } from "./scan.ts";
-import { yahooImapAuth, type YahooAuth } from "./yahoo-auth.ts";
-import { yahooMailForMailbox } from "./yahoo-mail.ts";
 
 export type AppHandle = {
   url: string;
@@ -27,18 +23,31 @@ export async function startApp(options: {
   openBrowser: boolean;
   keychain?: Keychain;
   googleAuth?: GoogleAuth;
-  yahooAuth?: YahooAuth;
   gmailMail?: GmailMail;
-  yahooMail?: YahooMail;
   now?: () => Date;
 }): Promise<AppHandle> {
   await mkdir(options.dataDir, { recursive: true });
   const store = openStore(options.dataDir);
   const keychain = options.keychain ?? macOsKeychain();
   const googleAuth = options.googleAuth ?? googleAuthFromEnv();
-  const yahooAuth = options.yahooAuth ?? yahooImapAuth();
   const now = options.now ?? (() => new Date());
   const pendingStates = new Map<string, string | null>();
+  const scansInFlight = new Map<string, Promise<unknown>>();
+  const scanProgress = new Map<string, { scanned: number; total: number }>();
+  const liveInventory = new Map<string, InventoryRow[]>();
+
+  function visibleInventory() {
+    const rows = new Map<string, InventoryRow>();
+    for (const row of store.listInventory(now())) {
+      rows.set(`${row.mailboxAddress}\n${row.identity}`, row);
+    }
+    for (const row of [...liveInventory.values()].flat()) {
+      rows.set(`${row.mailboxAddress}\n${row.identity}`, row);
+    }
+    return [...rows.values()].sort((left, right) =>
+      right.lastSeen.localeCompare(left.lastSeen),
+    );
+  }
 
   const server = createServer((request, response) => {
     void handleRequest(request, response).catch((error: unknown) => {
@@ -48,6 +57,18 @@ export async function startApp(options: {
   });
 
   async function scanMailbox(mailboxId: string) {
+    const existing = scansInFlight.get(mailboxId);
+    if (existing) {
+      return existing;
+    }
+    const run = scanMailboxNow(mailboxId).finally(() => {
+      scansInFlight.delete(mailboxId);
+    });
+    scansInFlight.set(mailboxId, run);
+    return run;
+  }
+
+  async function scanMailboxNow(mailboxId: string) {
     const mailbox = store.listMailboxes().find((item) => item.id === mailboxId);
     if (!mailbox) {
       throw new Error("Mailbox not found");
@@ -61,25 +82,32 @@ export async function startApp(options: {
       throw new Error("Mailbox needs reconnect");
     }
     store.setScanStatus(mailbox.id, "scanning");
+    scanProgress.set(mailbox.id, { scanned: 0, total: 0 });
     try {
       const current = now();
       const since = mailbox.lastSuccessfulScan ?? firstScanSince(current);
-      const messages =
-        mailbox.provider === "yahoo"
-          ? withoutSkippedYahooFolders(
-              await (
-                options.yahooMail ?? yahooMailForMailbox(keychain, mailbox)
-              ).listMessages({
-                since,
-              }),
-            )
-          : await (options.gmailMail ?? gmailMailForMailbox(keychain, mailbox.id)).listMessages({
-              since,
-            });
+      const messages = await (
+        options.gmailMail ?? gmailMailForMailbox(keychain, mailbox.id)
+      ).listMessages({
+        since,
+        onProgress(progress) {
+          scanProgress.set(mailbox.id, progress);
+        },
+        onMessages(found) {
+          liveInventory.set(
+            mailbox.id,
+            classifyMessages(mailbox.address, found, current),
+          );
+        },
+      });
       const rows = classifyMessages(mailbox.address, messages, current);
       store.saveInventory(mailbox.id, rows, current.toISOString());
+      scanProgress.delete(mailbox.id);
+      liveInventory.delete(mailbox.id);
       return rows;
     } catch (error) {
+      scanProgress.delete(mailbox.id);
+      liveInventory.delete(mailbox.id);
       store.setScanStatus(mailbox.id, "failed");
       throw error;
     }
@@ -140,6 +168,8 @@ export async function startApp(options: {
             id: mailbox.id,
             address: mailbox.address,
             status: mailbox.scanStatus,
+            scanned: scanProgress.get(mailbox.id)?.scanned ?? 0,
+            total: scanProgress.get(mailbox.id)?.total ?? 0,
           })),
         }),
       );
@@ -199,7 +229,7 @@ export async function startApp(options: {
         200,
         "application/json",
         JSON.stringify({
-          rows: filterInventory(store.listInventory(now()), url.searchParams),
+          rows: filterInventory(visibleInventory(), url.searchParams),
         }),
       );
       return;
@@ -249,51 +279,21 @@ export async function startApp(options: {
         send(response, 200, "application/json", JSON.stringify({ ok: true }));
         return;
       }
-      if (mailbox.provider === "gmail") {
-        const address = server.address();
-        if (!address || typeof address === "string") {
-          throw new Error("Server did not bind to a TCP port");
-        }
-        const state = randomUUID();
-        pendingStates.set(state, mailbox.id);
-        const redirectUri = `http://127.0.0.1:${address.port}/oauth/google/callback`;
-        send(
-          response,
-          200,
-          "application/json",
-          JSON.stringify({
-            authorizationUrl: googleAuth.createAuthorizationUrl(state, redirectUri),
-          }),
-        );
-        return;
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Server did not bind to a TCP port");
       }
-      const payload = (await readJson(request)) as { appPassword?: string };
-      if (!payload.appPassword) {
-        send(
-          response,
-          400,
-          "application/json",
-          JSON.stringify({ error: "Yahoo app password is required" }),
-        );
-        return;
-      }
-      try {
-        await yahooAuth.verify(mailbox.address, payload.appPassword);
-      } catch {
-        send(
-          response,
-          400,
-          "application/json",
-          JSON.stringify({
-            error: "Yahoo app password could not be used for this Mailbox",
-          }),
-        );
-        return;
-      }
-      await keychain.set(mailbox.id, payload.appPassword);
-      store.setReconnectNeeded(mailbox.id, false);
-      store.setDisconnected(mailbox.id, false);
-      send(response, 200, "application/json", JSON.stringify({ ok: true }));
+      const state = randomUUID();
+      pendingStates.set(state, mailbox.id);
+      const redirectUri = `http://127.0.0.1:${address.port}/oauth/google/callback`;
+      send(
+        response,
+        200,
+        "application/json",
+        JSON.stringify({
+          authorizationUrl: googleAuth.createAuthorizationUrl(state, redirectUri),
+        }),
+      );
       return;
     }
 
@@ -309,44 +309,6 @@ export async function startApp(options: {
       await keychain.delete(mailbox.id);
       store.deleteMailbox(mailbox.id);
       send(response, 200, "application/json", JSON.stringify({ ok: true }));
-      return;
-    }
-
-    if (request.method === "POST" && url.pathname === "/api/mailboxes/yahoo/connect") {
-      const payload = (await readJson(request)) as {
-        address?: string;
-        appPassword?: string;
-      };
-      if (!payload.address || !payload.appPassword) {
-        send(
-          response,
-          400,
-          "application/json",
-          JSON.stringify({ error: "Yahoo email and app password are required" }),
-        );
-        return;
-      }
-      try {
-        await yahooAuth.verify(payload.address, payload.appPassword);
-      } catch {
-        send(
-          response,
-          400,
-          "application/json",
-          JSON.stringify({
-            error: "Yahoo app password could not be used for this Mailbox",
-          }),
-        );
-        return;
-      }
-      const mailbox = {
-        id: randomUUID(),
-        provider: "yahoo" as const,
-        address: payload.address,
-      };
-      store.saveMailbox(mailbox);
-      await keychain.set(mailbox.id, payload.appPassword);
-      send(response, 200, "application/json", JSON.stringify({ mailbox }));
       return;
     }
 
@@ -400,9 +362,11 @@ export async function startApp(options: {
         "text/html; charset=utf-8",
         appPage(
           store.listMailboxes(),
-          filterInventory(store.listInventory(now()), url.searchParams),
-          store.anyMailboxScanned(),
+          filterInventory(visibleInventory(), url.searchParams),
+          store.anyMailboxScanned() ||
+            store.listMailboxes().some((mailbox) => mailbox.scanStatus === "scanning"),
           url.searchParams,
+          scanProgress,
         ),
       );
       return;
@@ -415,6 +379,12 @@ export async function startApp(options: {
   const address = server.address();
   if (!address || typeof address === "string") {
     throw new Error("Server did not bind to a TCP port");
+  }
+
+  for (const mailbox of store.listMailboxes()) {
+    if (mailbox.scanStatus === "scanning") {
+      store.setScanStatus(mailbox.id, "failed");
+    }
   }
 
   const openScan = (async () => {
@@ -450,6 +420,7 @@ function send(
 function appPage(
   mailboxes: {
     id: string;
+    provider: "gmail";
     address: string;
     scanned: boolean;
     scanStatus: string;
@@ -461,70 +432,94 @@ function appPage(
     lastSubject: string;
     mailboxAddress: string;
     identity: string;
+    firstSeen: string;
+    lastSeen: string;
     active: boolean;
+    leaveSignalFound: boolean;
+    listUnsubscribe: string | null;
     hidden?: boolean;
   }[],
   anyScanned: boolean,
   filters: URLSearchParams,
+  scanProgress: Map<string, { scanned: number; total: number }>,
 ): string {
   const hiddenView = filters.get("hidden") === "true";
+  const scanningNow = mailboxes.some((mailbox) => mailbox.scanStatus === "scanning");
+  const page = paginateInventory(inventory, filters);
   const inventoryHtml = !anyScanned
     ? `<p>Not scanned yet.</p>`
     : inventory.length === 0
-      ? `<p>None found.</p>`
-      : `<table>
-          <thead><tr><th>Subscription</th><th>Mailbox</th><th>Last subject</th><th>Active</th><th></th></tr></thead>
-          <tbody>${inventory
-            .map(
-              (row) =>
-                `<tr><td>${escapeHtml(row.label)}</td><td>${escapeHtml(row.mailboxAddress)}</td><td>${escapeHtml(row.lastSubject)}</td><td>${row.active ? "Active" : "Inactive"}</td><td><button type="button" data-hide="${hiddenView ? "unhide" : "hide"}" data-mailbox="${escapeHtml(row.mailboxAddress)}" data-identity="${escapeHtml(row.identity)}">${hiddenView ? "Unhide" : "Hide"}</button></td></tr>`,
-            )
+      ? `<p>${scanningNow ? "Scanning…" : "None found."}</p>`
+      : `<p>Opening a Leave page does not prove the Subscription was left.</p>
+        <div class="stage-table"><table>
+          <thead><tr><th>Actions</th><th>Subscription</th><th>Mailbox</th><th>Last subject</th><th>First seen</th><th>Last seen</th><th>Active</th><th>Leave signal</th><th>Leave URIs</th></tr></thead>
+          <tbody>${page.rows
+            .map((row) => {
+              const hide = `<button type="button" data-hide="${hiddenView ? "unhide" : "hide"}" data-mailbox="${escapeHtml(row.mailboxAddress)}" data-identity="${escapeHtml(row.identity)}">${hiddenView ? "Unhide" : "Hide"}</button>`;
+              return `<tr><td class="actions">${leaveOpenButton(row.listUnsubscribe)}${hide}</td><td class="subscription">${escapeHtml(row.label)}</td><td class="mailbox-address">${escapeHtml(row.mailboxAddress)}</td><td class="subject">${escapeHtml(row.lastSubject)}</td><td class="seen">${escapeHtml(row.firstSeen)}</td><td class="seen">${escapeHtml(row.lastSeen)}</td><td class="flag">${row.active ? "Active" : "Inactive"}</td><td class="flag">${row.leaveSignalFound ? "Found" : "None"}</td><td class="leave-uris">${leaveUriPicker(row.listUnsubscribe)}</td></tr>`;
+            })
             .join("")}</tbody>
-        </table>`;
-  const scanButtons = mailboxes
+        </table></div>
+        ${inventoryPager(page, filters)}`;
+  const mailboxRail = mailboxes
     .map((mailbox) => {
+      const progress = scanProgress.get(mailbox.id);
       const status =
-        mailbox.scanStatus === "idle" ? "" : ` (${escapeHtml(mailbox.scanStatus)})`;
+        mailbox.scanStatus === "idle"
+          ? ""
+          : mailbox.scanStatus === "scanning" && progress && progress.total > 0
+            ? ` (scanning ${progress.scanned}/${progress.total})`
+            : ` (${escapeHtml(mailbox.scanStatus)})`;
       const reconnect = mailbox.reconnectNeeded
         ? ` reconnect needed <button type="button" data-reconnect="${escapeHtml(mailbox.id)}">Reconnect</button>`
         : "";
-      return `<button type="button" data-scan="${escapeHtml(mailbox.id)}">Scan ${escapeHtml(mailbox.address)}</button>${status}${reconnect} <button type="button" data-disconnect="${escapeHtml(mailbox.id)}">Disconnect</button> <button type="button" data-delete="${escapeHtml(mailbox.id)}">Delete</button>`;
+      return `<div class="mailbox">
+        <p>${escapeHtml(mailbox.address)}${mailbox.disconnected ? " (disconnected)" : ""}</p>
+        <p><button type="button" data-scan="${escapeHtml(mailbox.id)}">Scan ${escapeHtml(mailbox.address)}</button>${status}${reconnect}</p>
+        <p><button type="button" data-disconnect="${escapeHtml(mailbox.id)}">Disconnect</button> <button type="button" data-delete="${escapeHtml(mailbox.id)}">Delete</button></p>
+      </div>`;
     })
     .join("");
+  const connectRail = `<p><button type="button" id="add">Add Mailbox</button></p>
+      <p><button type="button" id="google">Sign in with Google</button></p>`;
   const body =
     mailboxes.length === 0
-      ? `<main class="empty">
-      <h1>No Mailboxes connected</h1>
-      <p>Connect a Gmail or Yahoo Mailbox to build your Subscription inventory.</p>
-      <button type="button" id="add">Add Mailbox</button>
-      <p><button type="button" id="google">Sign in with Google</button></p>
-      ${yahooForm()}
-    </main>`
-      : `<main>
-      <h1>Mailboxes</h1>
-      <ul>${mailboxes.map((mailbox) => `<li>${escapeHtml(mailbox.address)}</li>`).join("")}</ul>
-      <button type="button" id="scan-all">Scan</button>
-      ${scanButtons}
-      <h2>Subscription inventory</h2>
-      <form method="get" action="/">
-        <p>Filter</p>
-        <p><input name="mailbox" placeholder="Mailbox" value="${escapeHtml(filters.get("mailbox") ?? "")}"></p>
-        <p>
+      ? `<div class="hud">
+      <aside class="rail">
+        <h1>Mailboxes</h1>
+        <p>No Mailboxes connected</p>
+        <p>Connect a Gmail Mailbox to build your Subscription inventory.</p>
+        ${connectRail}
+      </aside>
+      <section class="stage">
+        <h2>Subscription inventory</h2>
+        <p>Add a Mailbox to start the inventory.</p>
+      </section>
+    </div>`
+      : `<div class="hud">
+      <aside class="rail">
+        <h1>Mailboxes</h1>
+        ${mailboxRail}
+        <p><button type="button" id="scan-all">Scan</button></p>
+        ${connectRail}
+      </aside>
+      <section class="stage">
+        <h2>Subscription inventory</h2>
+        <form class="bar" method="get" action="/">
+          <p>Filter</p>
+          <input name="mailbox" placeholder="Mailbox" value="${escapeHtml(filters.get("mailbox") ?? "")}">
           <select name="active">
             <option value="">Active and inactive</option>
             <option value="true"${filters.get("active") === "true" ? " selected" : ""}>Active</option>
             <option value="false"${filters.get("active") === "false" ? " selected" : ""}>Inactive</option>
           </select>
-        </p>
-        <p>Search <input name="q" value="${escapeHtml(filters.get("q") ?? "")}"></p>
-        <p><label><input type="checkbox" name="hidden" value="true"${hiddenView ? " checked" : ""}> Hidden</label></p>
-        <button type="submit">Apply</button>
-      </form>
-      ${inventoryHtml}
-      <button type="button" id="add">Add Mailbox</button>
-      <p><button type="button" id="google">Sign in with Google</button></p>
-      ${yahooForm()}
-    </main>`;
+          <label>Search <input name="q" value="${escapeHtml(filters.get("q") ?? "")}"></label>
+          <label><input type="checkbox" name="hidden" value="true"${hiddenView ? " checked" : ""}> Hidden</label>
+          <button type="submit">Apply</button>
+        </form>
+        ${inventoryHtml}
+      </section>
+    </div>`;
 
   return `<!doctype html>
 <html lang="en">
@@ -533,14 +528,37 @@ function appPage(
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Mailbox subscriptions</title>
     <style>
-      :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
-      body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
-      main { max-width: 36rem; padding: 2rem; }
-      h1 { font-size: 1.5rem; margin: 0 0 0.75rem; }
-      p { margin: 0 0 1.5rem; line-height: 1.5; }
-      button { font: inherit; padding: 0.7rem 1.1rem; }
-      ul { padding-left: 1.2rem; }
-      .empty { text-align: center; }
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; min-height: 100%; }
+      body { background: #05070d; color: #d7fbff; font-family: "Avenir Next", "Segoe UI", sans-serif; }
+      button, input, select { font: inherit; }
+      .hud { display: grid; grid-template-columns: 18rem 1fr; min-height: 100vh; }
+      .rail { border-right: 1px solid #1b4d5c; padding: 1.25rem; background: #071018; }
+      .stage { padding: 1.25rem; overflow-x: auto; }
+      .stage-table { overflow-x: auto; }
+      td.actions, th:first-child { position: sticky; left: 0; background: #05070d; z-index: 1; }
+      td.actions { white-space: nowrap; }
+      td.actions button { margin: 0 0.35rem 0 0; }
+      td.mailbox-address, td.seen, td.flag { white-space: nowrap; }
+      td.subscription, td.subject { min-width: 8rem; }
+      td.leave-uris { max-width: 16rem; }
+      select[data-leave-uris] { max-width: 16rem; width: 16rem; }
+      @media (max-width: 800px) { .hud { grid-template-columns: 1fr; } .rail { border-right: 0; border-bottom: 1px solid #1b4d5c; } }
+      .rail h1, .stage h2 { margin: 0 0 1rem; font-size: 0.85rem; letter-spacing: 0.2em; color: #5cf2ff; text-transform: uppercase; }
+      .rail p, .stage p { margin: 0 0 0.75rem; line-height: 1.45; }
+      .rail button, .stage button { background: #08303a; color: #d7fbff; border: 1px solid #2ad4e6; padding: 0.45rem 0.7rem; cursor: pointer; }
+      .rail a { color: #5cf2ff; }
+      .rail ol { margin: 0 0 0.75rem; padding-left: 1.2rem; }
+      .mailbox { border-bottom: 1px solid #12313a; padding-bottom: 0.75rem; margin-bottom: 0.75rem; }
+      .bar { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 1rem; }
+      .bar input, .bar select, .rail input, .stage select { background: #071018; color: #d7fbff; border: 1px solid #1b4d5c; padding: 0.45rem; }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+      table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+      th, td { text-align: left; padding: 0.55rem 0.4rem; border-bottom: 1px solid #12313a; vertical-align: top; }
+      th { color: #5cf2ff; font-size: 0.72rem; letter-spacing: 0.12em; text-transform: uppercase; }
+      .pager { display: flex; gap: 0.75rem; align-items: center; margin-top: 1rem; }
+      .pager a { color: #5cf2ff; }
     </style>
   </head>
   <body>
@@ -602,27 +620,88 @@ function appPage(
           window.location.reload();
         });
       }
-      document.getElementById("yahoo").addEventListener("submit", async (event) => {
-        event.preventDefault();
-        const form = event.target;
-        const response = await fetch("/api/mailboxes/yahoo/connect", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            address: form.address.value,
-            appPassword: form.appPassword.value,
-          }),
+      if ([...document.querySelectorAll("[data-scan]")].some((button) =>
+        (button.nextSibling?.textContent ?? "").includes("scanning"),
+      )) {
+        const timer = setInterval(async () => {
+          const status = await (await fetch("/api/scan")).json();
+          if (status.mailboxes.every((mailbox) => mailbox.status !== "scanning")) {
+            clearInterval(timer);
+            window.location.reload();
+            return;
+          }
+          window.location.reload();
+        }, 1000);
+      }
+      for (const select of document.querySelectorAll("[data-leave-uris]")) {
+        const sync = () => {
+          const button = select.closest("tr")?.querySelector("[data-open-leave]");
+          if (!button) return;
+          const selected = select.value;
+          button.disabled = !/^https?:/i.test(selected);
+        };
+        select.addEventListener("change", sync);
+        sync();
+      }
+      for (const button of document.querySelectorAll("[data-open-leave]")) {
+        button.addEventListener("click", () => {
+          const selected = button.closest("tr")?.querySelector("[data-leave-uris]")?.value;
+          if (!selected || !/^https?:/i.test(selected)) {
+            return;
+          }
+          window.open(selected, "_blank");
         });
-        const data = await response.json();
-        if (!response.ok) {
-          document.getElementById("yahoo-error").textContent = data.error;
-          return;
-        }
-        window.location.reload();
-      });
+      }
     </script>
   </body>
 </html>`;
+}
+
+const inventoryPageSize = 25;
+
+function paginateInventory<T>(rows: T[], filters: URLSearchParams) {
+  const total = rows.length;
+  const pages = Math.max(1, Math.ceil(total / inventoryPageSize) || 1);
+  const requested = Number(filters.get("page") ?? "1");
+  const page = Number.isFinite(requested)
+    ? Math.min(pages, Math.max(1, Math.floor(requested)))
+    : 1;
+  const start = (page - 1) * inventoryPageSize;
+  return {
+    page,
+    pages,
+    total,
+    start,
+    rows: rows.slice(start, start + inventoryPageSize),
+  };
+}
+
+function inventoryPageHref(filters: URLSearchParams, page: number): string {
+  const params = new URLSearchParams(filters);
+  if (page <= 1) {
+    params.delete("page");
+  } else {
+    params.set("page", String(page));
+  }
+  const query = params.toString();
+  return query ? `/?${query}` : "/";
+}
+
+function inventoryPager(
+  page: { page: number; pages: number; total: number; start: number; rows: unknown[] },
+  filters: URLSearchParams,
+): string {
+  const from = page.total === 0 ? 0 : page.start + 1;
+  const to = page.start + page.rows.length;
+  const previous =
+    page.page > 1
+      ? `<a href="${escapeHtml(inventoryPageHref(filters, page.page - 1))}">Previous</a>`
+      : `<span>Previous</span>`;
+  const next =
+    page.page < page.pages
+      ? `<a href="${escapeHtml(inventoryPageHref(filters, page.page + 1))}">Next</a>`
+      : `<span>Next</span>`;
+  return `<nav class="pager">${previous}<span>${from}–${to} of ${page.total}</span>${next}</nav>`;
 }
 
 function filterInventory(rows: InventoryRow[], filters: URLSearchParams) {
@@ -654,14 +733,37 @@ function filterInventory(rows: InventoryRow[], filters: URLSearchParams) {
   });
 }
 
-function yahooForm(): string {
-  return `<form id="yahoo">
-        <p>Yahoo Mailbox</p>
-        <p><input name="address" type="email" placeholder="Yahoo email" required></p>
-        <p><input name="appPassword" type="password" placeholder="App password" required></p>
-        <p id="yahoo-error"></p>
-        <button type="submit">Connect Yahoo Mailbox</button>
-      </form>`;
+function leaveUris(header: string | null): string[] {
+  if (!header) {
+    return [];
+  }
+  return [...header.matchAll(/<([^>]+)>/g)].map((match) => match[1].trim());
+}
+
+function leaveOpenButton(header: string | null): string {
+  const uris = leaveUris(header);
+  if (uris.length === 0) {
+    return "";
+  }
+  const defaultPage = uris.find((uri) => /^https?:/i.test(uri)) ?? "";
+  return defaultPage
+    ? `<button type="button" data-open-leave data-leave-default="${escapeHtml(defaultPage)}">Open leave page</button>`
+    : `<button type="button" data-open-leave disabled>Open leave page</button>`;
+}
+
+function leaveUriPicker(header: string | null): string {
+  const uris = leaveUris(header);
+  if (uris.length === 0) {
+    return "—";
+  }
+  const defaultPage = uris.find((uri) => /^https?:/i.test(uri)) ?? "";
+  const options = uris
+    .map(
+      (uri) =>
+        `<option value="${escapeHtml(uri)}"${uri === defaultPage ? " selected" : ""}>${escapeHtml(uri)}</option>`,
+    )
+    .join("");
+  return `<select data-leave-uris>${options}</select>`;
 }
 
 function readJson(request: IncomingMessage): Promise<unknown> {

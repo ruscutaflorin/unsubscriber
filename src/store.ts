@@ -5,7 +5,7 @@ import type { InventoryRow } from "./scan.ts";
 
 export type MailboxRecord = {
   id: string;
-  provider: "gmail" | "yahoo";
+  provider: "gmail";
   address: string;
   lastSuccessfulScan: string | null;
   scanned: boolean;
@@ -42,6 +42,16 @@ export function openStore(dataDir: string) {
     );
   `);
   try {
+    db.exec("ALTER TABLE mailboxes ADD COLUMN last_successful_scan TEXT");
+  } catch {
+    // Existing databases already have the column.
+  }
+  try {
+    db.exec("ALTER TABLE mailboxes ADD COLUMN scanned INTEGER NOT NULL DEFAULT 0");
+  } catch {
+    // Existing databases already have the column.
+  }
+  try {
     db.exec("ALTER TABLE mailboxes ADD COLUMN scan_status TEXT NOT NULL DEFAULT 'idle'");
   } catch {
     // Existing databases already have the column.
@@ -75,7 +85,7 @@ export function openStore(dataDir: string) {
                   scan_status AS scanStatus,
                   reconnect_needed AS reconnectNeeded,
                   disconnected
-           FROM mailboxes ORDER BY address`,
+           FROM mailboxes WHERE provider = 'gmail' ORDER BY address`,
         )
         .all()
         .map((row) => ({
@@ -163,6 +173,7 @@ export function openStore(dataDir: string) {
                   body_leave_link AS bodyLeaveLink, hidden
            FROM subscriptions
            JOIN mailboxes ON mailboxes.id = subscriptions.mailbox_id
+           WHERE mailboxes.provider = 'gmail'
            ORDER BY last_seen DESC`,
         )
         .all() as Array<Record<string, unknown>>;
@@ -203,7 +214,9 @@ export function openStore(dataDir: string) {
     },
     anyMailboxScanned(): boolean {
       const row = db
-        .prepare("SELECT COUNT(*) AS count FROM mailboxes WHERE scanned = 1")
+        .prepare(
+          "SELECT COUNT(*) AS count FROM mailboxes WHERE scanned = 1 AND provider = 'gmail'",
+        )
         .get() as { count: number };
       return row.count > 0;
     },

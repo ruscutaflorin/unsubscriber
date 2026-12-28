@@ -60,7 +60,9 @@ export function googleAuthFromEnv(): GoogleAuth {
         { headers: { authorization: `Bearer ${tokens.access_token}` } },
       );
       if (!profileResponse.ok) {
-        throw new Error("Could not read the Gmail Mailbox address");
+        throw new Error(
+          await gmailProfileFailure(tokens.access_token, profileResponse),
+        );
       }
       const profile = (await profileResponse.json()) as { emailAddress?: string };
       if (!profile.emailAddress) {
@@ -74,4 +76,33 @@ export function googleAuthFromEnv(): GoogleAuth {
       };
     },
   };
+}
+
+async function gmailProfileFailure(
+  accessToken: string,
+  profileResponse: Response,
+): Promise<string> {
+  const body = await profileResponse.text();
+  let detail = body;
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: string } };
+    detail = parsed.error?.message ?? body;
+  } catch {
+    // Keep the raw body when Google does not return JSON.
+  }
+  const scopes = await grantedScopes(accessToken);
+  const message = `Could not read the Gmail Mailbox address (${profileResponse.status}: ${detail}; scopes: ${scopes || "unknown"})`;
+  console.error(message);
+  return message;
+}
+
+async function grantedScopes(accessToken: string): Promise<string> {
+  const response = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
+  );
+  if (!response.ok) {
+    return "";
+  }
+  const info = (await response.json()) as { scope?: string };
+  return info.scope ?? "";
 }
