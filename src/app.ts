@@ -7,6 +7,7 @@ import { macOsKeychain, type Keychain } from "./keychain.ts";
 import {
   classifyMessages,
   firstScanSince,
+  senderAddress,
   type GmailMail,
 } from "./scan.ts";
 import { openStore } from "./store.ts";
@@ -262,6 +263,83 @@ export async function startApp(options: {
       return;
     }
 
+    if (request.method === "POST" && url.pathname === "/api/inventory/delete-sender") {
+      const payload = (await readJson(request)) as {
+        mailboxAddress?: string;
+        identity?: string;
+      };
+      if (!payload.mailboxAddress || !payload.identity) {
+        send(
+          response,
+          400,
+          "application/json",
+          JSON.stringify({ error: "Mailbox and Subscription identity are required" }),
+        );
+        return;
+      }
+      const mailbox = store
+        .listMailboxes()
+        .find((item) => item.address === payload.mailboxAddress);
+      const row = visibleInventory().find(
+        (item) =>
+          item.mailboxAddress === payload.mailboxAddress &&
+          item.identity === payload.identity,
+      );
+      if (!mailbox || !row) {
+        send(
+          response,
+          404,
+          "application/json",
+          JSON.stringify({ error: "Subscription not found" }),
+        );
+        return;
+      }
+      if (mailbox.disconnected || mailbox.reconnectNeeded) {
+        send(
+          response,
+          409,
+          "application/json",
+          JSON.stringify({ error: "Mailbox needs reconnect" }),
+        );
+        return;
+      }
+      const mail = options.gmailMail ?? gmailMailForMailbox(keychain, mailbox.id);
+      try {
+        const from =
+          senderAddress(row) || (await mail.fromAddressForIdentity(row.identity));
+        if (!from) {
+          send(
+            response,
+            409,
+            "application/json",
+            JSON.stringify({
+              error: "Could not find the sender for that Subscription",
+            }),
+          );
+          return;
+        }
+        const result = await mail.deleteFromSender(from);
+        store.deleteSubscription(payload.mailboxAddress, payload.identity);
+        send(response, 200, "application/json", JSON.stringify(result));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Delete failed";
+        if (/403|insufficient|reconnect/i.test(message)) {
+          store.setReconnectNeeded(mailbox.id, true);
+          send(
+            response,
+            409,
+            "application/json",
+            JSON.stringify({
+              error: "Mailbox needs reconnect to delete emails",
+            }),
+          );
+          return;
+        }
+        send(response, 500, "application/json", JSON.stringify({ error: message }));
+      }
+      return;
+    }
+
     const mailboxAction = url.pathname.match(
       /^\/api\/mailboxes\/([^/]+)\/(reconnect|disconnect)$/,
     );
@@ -432,6 +510,7 @@ function appPage(
     lastSubject: string;
     mailboxAddress: string;
     identity: string;
+    fromAddress: string;
     firstSeen: string;
     lastSeen: string;
     active: boolean;
@@ -456,7 +535,8 @@ function appPage(
           <tbody>${page.rows
             .map((row) => {
               const hide = `<button type="button" data-hide="${hiddenView ? "unhide" : "hide"}" data-mailbox="${escapeHtml(row.mailboxAddress)}" data-identity="${escapeHtml(row.identity)}">${hiddenView ? "Unhide" : "Hide"}</button>`;
-              return `<tr><td class="actions">${leaveOpenButton(row.listUnsubscribe)}${hide}</td><td class="subscription">${escapeHtml(row.label)}</td><td class="mailbox-address">${escapeHtml(row.mailboxAddress)}</td><td class="subject">${escapeHtml(row.lastSubject)}</td><td class="seen">${escapeHtml(row.firstSeen)}</td><td class="seen">${escapeHtml(row.lastSeen)}</td><td class="flag">${row.active ? "Active" : "Inactive"}</td><td class="flag">${row.leaveSignalFound ? "Found" : "None"}</td><td class="leave-uris">${leaveUriPicker(row.listUnsubscribe)}</td></tr>`;
+              const remove = `<button type="button" data-delete-sender data-mailbox="${escapeHtml(row.mailboxAddress)}" data-identity="${escapeHtml(row.identity)}" data-sender="${escapeHtml(senderAddress(row) || row.label)}">Delete emails</button>`;
+              return `<tr><td class="actions">${leaveOpenButton(row.listUnsubscribe)}${hide}${remove}</td><td class="subscription">${escapeHtml(row.label)}</td><td class="mailbox-address">${escapeHtml(row.mailboxAddress)}</td><td class="subject">${escapeHtml(row.lastSubject)}</td><td class="seen">${escapeHtml(row.firstSeen)}</td><td class="seen">${escapeHtml(row.lastSeen)}</td><td class="flag">${row.active ? "Active" : "Inactive"}</td><td class="flag">${row.leaveSignalFound ? "Found" : "None"}</td><td class="leave-uris">${leaveUriPicker(row.listUnsubscribe)}</td></tr>`;
             })
             .join("")}</tbody>
         </table></div>
@@ -518,6 +598,10 @@ function appPage(
           <button type="submit">Apply</button>
         </form>
         ${inventoryHtml}
+        <div id="confirm-delete" hidden>
+          <p>Delete all emails from <span data-confirm-sender></span> in <span data-confirm-mailbox></span>? They will be moved to Trash.</p>
+          <p><button type="button" data-confirm-delete>Delete emails</button> <button type="button" data-cancel-delete>Cancel</button></p>
+        </div>
       </section>
     </div>`;
 
@@ -559,6 +643,8 @@ function appPage(
       th { color: #5cf2ff; font-size: 0.72rem; letter-spacing: 0.12em; text-transform: uppercase; }
       .pager { display: flex; gap: 0.75rem; align-items: center; margin-top: 1rem; }
       .pager a { color: #5cf2ff; }
+      #confirm-delete { position: fixed; left: 50%; top: 20%; transform: translateX(-50%); z-index: 2; width: min(32rem, calc(100% - 2rem)); padding: 1rem; border: 1px solid #2ad4e6; background: #071018; }
+      #confirm-delete[hidden] { display: none; }
     </style>
   </head>
   <body>
@@ -578,6 +664,40 @@ function appPage(
           window.location.reload();
         });
       }
+      const confirmDelete = document.getElementById("confirm-delete");
+      let pendingDelete = null;
+      for (const button of document.querySelectorAll("[data-delete-sender]")) {
+        button.addEventListener("click", () => {
+          pendingDelete = {
+            mailboxAddress: button.getAttribute("data-mailbox"),
+            identity: button.getAttribute("data-identity"),
+          };
+          if (!confirmDelete) return;
+          confirmDelete.querySelector("[data-confirm-sender]").textContent =
+            button.getAttribute("data-sender") ?? "";
+          confirmDelete.querySelector("[data-confirm-mailbox]").textContent =
+            button.getAttribute("data-mailbox") ?? "";
+          confirmDelete.hidden = false;
+        });
+      }
+      confirmDelete?.querySelector("[data-cancel-delete]")?.addEventListener("click", () => {
+        pendingDelete = null;
+        confirmDelete.hidden = true;
+      });
+      confirmDelete?.querySelector("[data-confirm-delete]")?.addEventListener("click", async () => {
+        if (!pendingDelete) return;
+        const response = await fetch("/api/inventory/delete-sender", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(pendingDelete),
+        });
+        if (!response.ok) {
+          const data = await response.json();
+          window.alert(data.error ?? "Delete failed");
+          return;
+        }
+        window.location.reload();
+      });
       for (const button of document.querySelectorAll("[data-hide]")) {
         button.addEventListener("click", async () => {
           await fetch("/api/inventory/" + button.getAttribute("data-hide"), {

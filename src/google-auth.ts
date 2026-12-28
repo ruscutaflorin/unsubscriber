@@ -9,7 +9,7 @@ export type GoogleAuth = {
   exchangeCode: (code: string, redirectUri: string) => Promise<GoogleTokens>;
 };
 
-const gmailReadonly = "https://www.googleapis.com/auth/gmail.readonly";
+const gmailModify = "https://www.googleapis.com/auth/gmail.modify";
 
 export function googleAuthFromEnv(): GoogleAuth {
   const clientId = process.env.GOOGLE_CLIENT_ID ?? "";
@@ -21,7 +21,7 @@ export function googleAuthFromEnv(): GoogleAuth {
       url.searchParams.set("client_id", clientId);
       url.searchParams.set("redirect_uri", redirectUri);
       url.searchParams.set("response_type", "code");
-      url.searchParams.set("scope", gmailReadonly);
+      url.searchParams.set("scope", gmailModify);
       url.searchParams.set("access_type", "offline");
       url.searchParams.set("prompt", "consent");
       url.searchParams.set("state", state);

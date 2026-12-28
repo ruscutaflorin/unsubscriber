@@ -20,11 +20,27 @@ export type GmailMail = {
     onProgress?: (progress: ScanProgress) => void;
     onMessages?: (messages: MailMessage[]) => void;
   }) => Promise<MailMessage[]>;
+  deleteFromSender: (fromAddress: string) => Promise<{ deleted: number }>;
+  fromAddressForIdentity: (identity: string) => Promise<string>;
 };
+
+export function senderAddress(row: {
+  fromAddress?: string;
+  identity: string;
+}): string {
+  if (row.fromAddress) {
+    return row.fromAddress;
+  }
+  if (/^[^\s@]+@[^\s@]+$/.test(row.identity)) {
+    return row.identity;
+  }
+  return "";
+}
 
 export type InventoryRow = {
   mailboxAddress: string;
   identity: string;
+  fromAddress: string;
   label: string;
   lastSubject: string;
   firstSeen: string;
@@ -63,6 +79,7 @@ export function classifyMessages(
     const row: InventoryRow = {
       mailboxAddress,
       identity,
+      fromAddress: fromAddress(message.from),
       label: fromName(message.from) || fromAddress(message.from),
       lastSubject: message.subject,
       firstSeen: message.receivedAt,
@@ -86,6 +103,7 @@ export function classifyMessages(
       existing.lastSeen = message.receivedAt;
       existing.lastSubject = message.subject;
       existing.label = row.label;
+      existing.fromAddress = row.fromAddress;
       existing.listUnsubscribe = row.listUnsubscribe;
       existing.listUnsubscribePost = row.listUnsubscribePost;
       existing.bodyLeaveLink = row.bodyLeaveLink;
@@ -112,7 +130,7 @@ function fromName(from: string): string {
   return match?.[1]?.replaceAll('"', "").trim() ?? "";
 }
 
-function fromAddress(from: string): string {
+export function fromAddress(from: string): string {
   const match = from.match(/<([^>]+)>/);
   return match?.[1] ?? from.trim();
 }

@@ -30,6 +30,7 @@ export function openStore(dataDir: string) {
     CREATE TABLE IF NOT EXISTS subscriptions (
       mailbox_id TEXT NOT NULL,
       identity TEXT NOT NULL,
+      from_address TEXT,
       label TEXT NOT NULL,
       last_subject TEXT NOT NULL,
       first_seen TEXT NOT NULL,
@@ -58,6 +59,11 @@ export function openStore(dataDir: string) {
   }
   try {
     db.exec("ALTER TABLE subscriptions ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0");
+  } catch {
+    // Existing databases already have the column.
+  }
+  try {
+    db.exec("ALTER TABLE subscriptions ADD COLUMN from_address TEXT");
   } catch {
     // Existing databases already have the column.
   }
@@ -111,10 +117,11 @@ export function openStore(dataDir: string) {
     saveInventory(mailboxId: string, rows: InventoryRow[], scannedAt: string) {
       const insert = db.prepare(
         `INSERT INTO subscriptions (
-           mailbox_id, identity, label, last_subject, first_seen, last_seen,
+           mailbox_id, identity, from_address, label, last_subject, first_seen, last_seen,
            list_unsubscribe, list_unsubscribe_post, body_leave_link
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(mailbox_id, identity) DO UPDATE SET
+           from_address = excluded.from_address,
            label = excluded.label,
            last_subject = excluded.last_subject,
            first_seen = min(subscriptions.first_seen, excluded.first_seen),
@@ -127,6 +134,7 @@ export function openStore(dataDir: string) {
         insert.run(
           mailboxId,
           row.identity,
+          row.fromAddress,
           row.label,
           row.lastSubject,
           row.firstSeen,
@@ -166,7 +174,8 @@ export function openStore(dataDir: string) {
       const day = 24 * 60 * 60 * 1000;
       const rows = db
         .prepare(
-          `SELECT mailboxes.address AS mailboxAddress, identity, label,
+          `SELECT mailboxes.address AS mailboxAddress, identity,
+                  from_address AS fromAddress, label,
                   last_subject AS lastSubject, first_seen AS firstSeen,
                   last_seen AS lastSeen, list_unsubscribe AS listUnsubscribe,
                   list_unsubscribe_post AS listUnsubscribePost,
@@ -189,6 +198,7 @@ export function openStore(dataDir: string) {
         return {
           mailboxAddress: String(row.mailboxAddress),
           identity: String(row.identity),
+          fromAddress: row.fromAddress ? String(row.fromAddress) : "",
           label: String(row.label),
           lastSubject: String(row.lastSubject),
           firstSeen: String(row.firstSeen),
@@ -203,6 +213,13 @@ export function openStore(dataDir: string) {
           hidden: Boolean(row.hidden),
         };
       });
+    },
+    deleteSubscription(mailboxAddress: string, identity: string) {
+      db.prepare(
+        `DELETE FROM subscriptions
+         WHERE identity = ?
+           AND mailbox_id = (SELECT id FROM mailboxes WHERE address = ?)`,
+      ).run(identity, mailboxAddress);
     },
     setHidden(mailboxAddress: string, identity: string, hidden: boolean) {
       db.prepare(
